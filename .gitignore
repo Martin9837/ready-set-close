@@ -32,6 +32,11 @@ yarn-error.*
 
 # local env files
 .env*.local
+# Plain `.env` too, not just `.env*.local`. The functions runtime reads its
+# Stripe and Twilio secrets from the environment, so a `functions/.env` would
+# hold live credentials — and the previous pattern would not have caught it.
+.env
+functions/.env
 
 # typescript
 *.tsbuildinfo
@@ -39,3 +44,12 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# Firebase emulator scratch output
+*-debug.log
+.firebase/
+
+# Play Store upload key. `eas.json` points at this path, so dropping the file
+# in the repo root would commit a GCP service-account private key.
+google-play-service-account.json
+*-service-account.json

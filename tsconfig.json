@@ -2,5 +2,32 @@
   "extends": "expo/tsconfig.base",
   "compilerOptions": {
     "strict": true
-  }
+  },
+  "exclude": [
+    "functions",
+    "node_modules",
+    "test",
+
+    // Superseded HomeHub code. None of it is reachable from App.tsx — the app
+    // mounts RSCNavigator only — and it is written against the old HomeHub
+    // `AppUser`/`UserRole` shapes, which the RSC auth model replaced. Excluded
+    // rather than deleted so it stays available for reference; delete these
+    // paths (plus the "Legacy HomeHub tokens" block in src/theme/colors.ts and
+    // the unused firebase/stripe deps) if HomeHub is confirmed dead.
+    "src/screens/admin",
+    "src/screens/auth",
+    "src/screens/client",
+    "src/screens/inspector",
+    "src/screens/vendor",
+    "src/screens/shared",
+    "src/navigation/index.tsx",
+    "src/navigation/AuthNavigator.tsx",
+    "src/navigation/ClientNavigator.tsx",
+    "src/navigation/InspectorNavigator.tsx",
+    "src/navigation/InspectorOnboarding.tsx",
+    "src/navigation/VendorNavigator.tsx",
+    "src/navigation/AdminNavigator.tsx",
+    "src/demo",
+    "src/components/ui"
+  ]
 }

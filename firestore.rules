@@ -1,0 +1,547 @@
+rules_version = '2';
+
+// Ready Set Close — Firestore security rules.
+//
+// Replaces a fully-open ruleset (`allow read, write: if true`) that exposed every
+// document — buyer PII, leads, vendor records — to anyone with the project ID.
+//
+// Principles:
+//  * Nothing is readable or writable without authentication.
+//  * A user's role lives in their own users/{uid} doc and is NOT self-assignable,
+//    so a client cannot promote itself to admin or flip its own `approved` flag.
+//  * Money/status fields that drive billing are server-only (Cloud Functions use
+//    the Admin SDK, which bypasses these rules).
+//  * `otps` is server-only: OTP codes must never be client-readable, or phone
+//    verification can be trivially bypassed.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ─── Helpers ─────────────────────────────────────────────────────────────
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function myUserPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    /** Does the caller have a profile document at all? */
+    function hasProfile() {
+      return isSignedIn() && exists(myUserPath());
+    }
+
+    /**
+     * Read one field off the caller's own profile, or `fallback`.
+     *
+     * Every accessor is written to return a *scalar* in both branches. Returning
+     * a map from one branch and `{}` from the other raises an evaluation error in
+     * the rules engine — which still denies the request, but reports it as a
+     * fault rather than a policy decision, and makes deny logs unreadable.
+     *
+     * The `exists()` guard is what makes this safe for a caller with no profile
+     * yet: `get()` on a missing document returns null, and reading a field off
+     * null is an error.
+     */
+    function myField(key, fallback) {
+      return hasProfile() ? get(myUserPath()).data.get(key, fallback) : fallback;
+    }
+
+    function myRole() {
+      return myField('role', '');
+    }
+
+    function isAdmin() {
+      return myRole() == 'admin';
+    }
+
+    /**
+     * Fields a client must never change on itself.
+     *
+     * `suspended` is here so a suspended account cannot lift its own suspension.
+     *
+     * `serviceId` and `metro` are here because they are the exclusive-territory
+     * key. A vendor states them once at signup; letting them be edited *after*
+     * approval orphans the lock — every release path (lapse, suspension, account
+     * deletion) recomputes `${serviceId}__${metro}` from the *current* user doc,
+     * so a vendor who moved their metro leaves the original market locked
+     * forever with nobody billed for it, and gets a free lock on the new one.
+     *
+     * The billing identity fields are here because `cancelSubscription` acts on
+     * whatever `subscriptionId` sits on the caller's own document, and the
+     * webhook resolves identity through `stripeCustomerId`.
+     *
+     * `invitedByUid` / `referredByUid` are the attribution `redeemInvite` exists
+     * to establish server-side; a client that could rewrite them could re-point
+     * itself under any professional.
+     *
+     * The `rejected*` family is here because `approved` alone does not gate the
+     * app: both approval queues filter on `rejected != true` and the navigator
+     * routes on `rejected == true`. With only `approved` protected, a declined
+     * applicant could clear their own rejection with a single write and walk
+     * straight back into the queue — so a hard reject was not actually
+     * enforceable. `rejectUser` writes all four.
+     */
+    function noPrivilegeEscalation() {
+      return !request.resource.data.diff(resource.data)
+                .affectedKeys()
+                .hasAny([
+                  'role', 'approved', 'suspended',
+                  'rejected', 'rejectionReason', 'rejectedAt', 'rejectedBy',
+                  'inspectorId', 'realtorId', 'vendorId',
+                  'serviceId', 'metro',
+                  'subscriptionPlan', 'subscriptionRate', 'subscriptionRenewsAt',
+                  'subscriptionStatus', 'subscriptionId', 'subscriptionStart',
+                  'subscriptionCancelAtPeriodEnd', 'stripeCustomerId',
+                  'monthlyImpressions', 'monthlyAttribution', 'monthlyLeadLimit',
+                  'invitedByUid', 'referredByUid', 'verifiedPhone',
+                  // An identity claim, not a preference. Fixed at application.
+                  // `nrdsVerification` is here too so a client cannot forge its
+                  // own verdict — that field is written by `approveUser`.
+                  'nrdsId', 'nrdsVerification',
+                ]);
+    }
+
+    /**
+     * The complete set of fields a client may write when creating its own
+     * profile — an allow-list, not a deny-list.
+     *
+     * A deny-list is the wrong shape for `create`: `diff(resource.data)` has no
+     * previous document to compare against, so `noPrivilegeEscalation()` cannot
+     * be reused here, and anything simply absent from a deny-list is permitted.
+     * That gap let a signup self-assert `inspectorId` — and because lead reads
+     * are keyed on that id (see the `leads` rules below), asserting a victim
+     * inspector's id returned every one of their buyers' names, phone numbers
+     * and property addresses. It also let an applicant plant
+     * `requestedTier: 'tier1'` plus a `subscriptionRate`, i.e. claim the paid
+     * exclusive lock and inflate platform revenue.
+     *
+     * Role ids (`inspectorId`/`realtorId`/`vendorId`) are deliberately excluded:
+     * they are identity, so they are minted by `approveUser` server-side.
+     */
+    function onlySelfSignupFields() {
+      return request.resource.data.keys().hasOnly([
+        'uid', 'email', 'role', 'name', 'phone', 'approved', 'createdAt',
+        // A vendor's application: which category, which market, which tier they
+        // are asking for. All three are *requests* an admin then confirms —
+        // `approveUser` decides the tier that actually grants exclusivity.
+        'serviceId', 'metro', 'requestedTier',
+        // A realtor's NAR membership id. Writable here and nowhere else: it is
+        // in the update deny-list above, so it is fixed at the moment of
+        // application. Both halves are required and the pairing is the point —
+        // allow-listed without being deny-listed, a realtor could sign up with
+        // a placeholder, get approved on it, and then swap in somebody else's
+        // id, or launder one that had been flagged.
+        'nrdsId',
+        // Vestigial. It was set by the colleague-referral deep link at signup,
+        // before there was a document to protect; that mechanic went with the
+        // inspector role and no signup path writes it today. Kept because
+        // `hasOnly` is an upper bound — an entry nothing sends permits nothing
+        // — and because the deny-list above still has to stop it being
+        // rewritten on the accounts that already carry one.
+        'referredByUid',
+        // The agreement gate runs BEFORE sign-up, so by the time there is a
+        // document to write, acceptance has already happened on the device.
+        // `signUpPro` carries it onto the create; `legalStampIsServerTime()`
+        // below is what stops it being a value of the client's choosing.
+        'legalAcceptedVersion', 'legalAcceptedAt',
+      ]);
+    }
+
+    /**
+     * An acceptance timestamp must BE the server's clock, not report it.
+     *
+     * The version and the timestamp are deliberately client-writable: a user
+     * has to be able to record their own acceptance, there is no Cloud Function
+     * in this path, and the gate runs before sign-in so nothing server-side has
+     * seen it. But a record the device can date is not a record — the entire
+     * value of keeping one is being able to say when somebody agreed, and a
+     * free-form timestamp is worth nothing in the dispute it exists for.
+     *
+     * Pinning it to `request.time` makes it a server stamp written by a client:
+     * `serverTimestamp()` resolves to exactly this value, so the honest write
+     * passes and a chosen one cannot. A write that does not touch the field at
+     * all is unaffected.
+     *
+     * Two obligations, and they are separate:
+     *
+     *  1. A stamp, if written at all, must equal `request.time`.
+     *  2. A version change must come WITH a stamp. Without this, moving the
+     *     version alone would claim acceptance of terms never shown, leaving an
+     *     old timestamp sitting under a new version — the record would then
+     *     assert the user agreed to the current terms on a date before they
+     *     existed.
+     *
+     * The converse is deliberately allowed: a stamp may be refreshed without a
+     * version change. That is what happens when someone re-accepts the version
+     * they are already on, after a reinstall wiped the device record.
+     *
+     * Create and update need separate helpers because the key sets differ.
+     * On create the whole document is the write, so `keys()` is the right
+     * question. On update `keys()` is the *resulting* document — which already
+     * contains these fields — so asking it there would make every ordinary
+     * profile edit fail on a stamp it never touched. Only `affectedKeys()`
+     * answers "did this write change it".
+     */
+    function legalStampOnCreate() {
+      return (!request.resource.data.keys().hasAny(['legalAcceptedAt'])
+              || request.resource.data.legalAcceptedAt == request.time)
+             && (!request.resource.data.keys().hasAny(['legalAcceptedVersion'])
+                 || request.resource.data.keys().hasAny(['legalAcceptedAt']));
+    }
+
+    function legalStampOnUpdate() {
+      return (!request.resource.data.diff(resource.data).affectedKeys()
+                 .hasAny(['legalAcceptedAt'])
+              || request.resource.data.legalAcceptedAt == request.time)
+             && (!request.resource.data.diff(resource.data).affectedKeys()
+                    .hasAny(['legalAcceptedVersion'])
+                 || request.resource.data.diff(resource.data).affectedKeys()
+                       .hasAny(['legalAcceptedAt']));
+    }
+
+    // ─── users ───────────────────────────────────────────────────────────────
+    // You may read and update your own profile. Role/approval changes are
+    // reserved for admins and Cloud Functions. Deletion is never allowed from a
+    // client — it would orphan leads.
+    match /users/{uid} {
+      /**
+       * The professional who referred this user.
+       *
+       * A realtor's pipeline needs their own buyers' addresses and closing
+       * dates, so the referrer can read the buyers they brought in — and only
+       * those. Firestore evaluates read rules against every candidate document
+       * in a query and rejects the whole query if any would fail, so this also
+       * forces callers to filter by `invitedByUid` rather than listing every
+       * user.
+       *
+       * The `referredByUid` branch went with the inspector role. It authorised
+       * the colleague-referral discount, which only ever existed on the
+       * inspector dashboard — and it was never actually wired up: no signup
+       * path has ever written `referredByUid` (it is client-assertable at
+       * create but never server-set), so in production the query it authorised
+       * always came back empty. Dropping a read grant on `users` — the
+       * collection carrying email, Stripe customer ids and subscription state
+       * — costs nothing while nothing reads it, and a client-writable key into
+       * a read rule is the exact shape of the bug the create allow-list above
+       * exists to document. If a realtor-to-realtor referral is ever built it
+       * needs a server-side writer *and* this branch back.
+       */
+      function isMyReferral() {
+        return isSignedIn()
+               && resource.data.get('invitedByUid', '') == request.auth.uid;
+      }
+
+      allow get, list: if isSignedIn()
+                       && (request.auth.uid == uid || isMyReferral() || isAdmin());
+
+      // Self-signup: the new doc must be for yourself, must be one of the
+      // non-privileged roles, and must not arrive pre-approved.
+      //
+      // Buyer accounts are created by the `redeemInvite` Cloud Function (Admin
+      // SDK, so these rules do not apply) precisely so the buyer -> realtor link
+      // and the `approved` flag come from the server rather than the device.
+      allow create: if isSignedIn()
+                    && request.auth.uid == uid
+                    && request.resource.data.role in ['realtor', 'vendor']
+                    && request.resource.data.approved == false
+                    && onlySelfSignupFields()
+                    && legalStampOnCreate();
+
+      allow update: if isAdmin()
+                    || (isSignedIn() && request.auth.uid == uid
+                        && noPrivilegeEscalation()
+                        && legalStampOnUpdate());
+
+      allow delete: if false;
+    }
+
+    // ─── publicProfiles ──────────────────────────────────────────────────────
+    // A deliberately thin projection of `users`: name, brokerage, phone, role.
+    //
+    // It exists because a buyer has to see their realtor's name and number — that
+    // attribution bar is the product's core branding — but must not see the rest
+    // of the `users` doc, which carries email, Stripe customer ids and
+    // subscription state. Maintained by the `syncPublicProfile` Cloud Function so
+    // the projection cannot drift or be forged.
+    match /publicProfiles/{uid} {
+      allow read:  if isSignedIn();
+      allow write: if false;
+    }
+
+    // ─── vendors ─────────────────────────────────────────────────────────────
+    // Vendor listings are catalogue data: any signed-in user may browse them.
+    // Only the owning vendor may edit their own listing, and only an admin may
+    // approve one or change its subscription tier.
+    match /vendors/{vendorId} {
+      /**
+       * The descriptive copy a vendor owns about themselves — an allow-list,
+       * not a deny-list.
+       *
+       * A deny-list was the wrong shape here for the same reason it was wrong
+       * on `users`: it named only `approved`/`plan`/`tier`/`stripeCustomerId`/
+       * `territory`, so everything it forgot was writable. That left a vendor
+       * free to set `verified: true`, `rating: 5.0` and `reviews: 99999` on
+       * their own catalogue entry — the three signals the buyer-facing grid
+       * sorts and badges on, and the entire basis of "a realtor-vetted
+       * network".
+       *
+       * `discount` is deliberately absent: it is the buyer's offer, it has a
+       * floor, and until that floor is enforced it stays server-set.
+       */
+      function onlyOwnListingCopy() {
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'name', 'vendor', 'icon', 'tagline', 'about',
+          'offerings', 'phone', 'serving', 'since', 'updatedAt',
+        ]);
+      }
+
+      allow read: if isSignedIn();
+
+      // Listings are created by `approveUser` (Admin SDK, so these rules do not
+      // apply), never by a device.
+      //
+      // The previous rule asked only that you were signed in, that `uid` was
+      // your own, and that `approved` was false — no role check and no binding
+      // between the document id and your minted `vendorId`. Since the id *is*
+      // the vendorId and `fetchServiceById` resolves any id, any signed-in user
+      // — a buyer included — could publish a listing at an id of their
+      // choosing, carrying a VERIFIED badge and their own phone number, and
+      // hand out `https://readysetclose.app/vendor/<id>` to reach it.
+      //
+      // Closing create also stops a listing being pre-poisoned ahead of
+      // approval: `approveUser` publishes with `{ merge: true }`, so any field
+      // planted here would have survived and gone live.
+      allow create: if false;
+
+      allow update: if isAdmin()
+                    || (isSignedIn()
+                        && resource.data.uid == request.auth.uid
+                        && onlyOwnListingCopy());
+
+      allow delete: if isAdmin();
+    }
+
+    // ─── leads ───────────────────────────────────────────────────────────────
+    // A lead carries buyer PII, so it is visible only to the parties involved:
+    // the referring realtor, the assigned vendor, the buyer, or an admin. Fee
+    // fields are written by Cloud Functions only.
+    match /leads/{leadId} {
+      // `get` with a default on every side: a lead created by a realtor has no
+      // inspectorId, and comparing a missing field against a missing profile
+      // field would otherwise make unrelated parties match on ''.
+      //
+      // `matchesId('inspectorId')` stays for historical leads: documents
+      // written before the inspector role was retired still carry the id, and
+      // so do the accounts that own them, so those parties keep the access
+      // they already had. Nothing new is ever stamped with it.
+      //
+      // `referrerUid` is matched as well as `realtorId` because `requestQuote`
+      // attributes a lead by both, and the two can disagree. It resolves
+      // `realtorId` off the referrer's user document and, when there is none
+      // — referrer still pending approval, or a historical inspector account —
+      // logs a warning and stamps `referrerUid` alone rather than failing the
+      // buyer's quote. Without this branch every such lead would be unreadable
+      // by the realtor who generated it, permanently: the id is not backfilled
+      // onto leads already written.
+      //
+      // Safe for `list` even though it takes no `matchesId` guard.
+      // `request.auth.uid` is never '', so a lead with no `referrerUid` falls
+      // back to '' and cannot match — the same reason the `buyerUid` branch
+      // needs no guard, and unlike the role ids, where *both* sides can be
+      // missing. An unfiltered "all leads" query still fails on the first
+      // document that is not the caller's.
+      function isParty() {
+        return isSignedIn() && (
+          resource.data.get('buyerUid', '')    == request.auth.uid ||
+          resource.data.get('referrerUid', '') == request.auth.uid ||
+          matchesId('inspectorId') ||
+          matchesId('realtorId')   ||
+          matchesId('vendorId')
+        );
+      }
+
+      /** True when the lead and the caller share a non-empty role id. */
+      function matchesId(field) {
+        return myField(field, '') != ''
+               && resource.data.get(field, '') == myField(field, '');
+      }
+
+      function touchedKeys() {
+        return request.resource.data.diff(resource.data).affectedKeys();
+      }
+
+      /**
+       * Fields that decide money or identity. Server-only for every party,
+       * including the vendor and the referring professional.
+       *
+       * The attribution ids are here, not just the fee fields: a party who
+       * could rewrite `vendorId` could re-point an existing lead at a
+       * competitor, and one who could rewrite `referrerUid` could redirect the
+       * referral share.
+       */
+      function serverOwnedLeadFields() {
+        return [
+          'leadFee', 'inspectorEarning', 'stripePaymentId',
+          'buyerUid', 'vendorId', 'vendorUid', 'referrerUid',
+          'inspectorId', 'realtorId', 'source', 'createdAt',
+        ];
+      }
+
+      // Firestore evaluates read rules against every candidate document in a
+      // query and rejects the whole query if any would fail. Using isParty()
+      // for `list` therefore forces callers to filter by their own
+      // realtorId/referrerUid/vendorId/buyerUid — an unfiltered "all leads"
+      // query errors out instead of dumping every buyer's PII.
+      //
+      // Matching `referrerUid` widens what a realtor may *ask for*, not what
+      // any one query returns: the filter still has to be their own uid or
+      // their own role id, and every document the query would return is
+      // checked against isParty() again before it is served.
+      allow get, list: if isParty() || isAdmin();
+
+      // Leads are created by the `requestQuote` callable (Admin SDK), never by
+      // a device.
+      //
+      // The previous rule validated the caller's role and nothing whatsoever
+      // about the document: not `vendorId`, not `buyerUid`, not `status`. Since
+      // `vendors` is readable by any signed-in user and the document id *is*
+      // the vendorId, a professional could enumerate every real vendor and
+      // write fabricated leads against them in a loop — each one auto-stamped
+      // $30 by the `onLeadCreated` trigger, which fires on any document written
+      // to this collection. `enforceRateLimit` lives inside the callables, so
+      // this path had no ceiling at all.
+      allow create: if false;
+
+      // Parties may annotate a lead. Two things they may not do:
+      //
+      //  * touch anything in `serverOwnedLeadFields()`;
+      //  * move `status` unless they are the assigned vendor.
+      //
+      // The status restriction is the one that matters. `isParty()` includes
+      // the buyer, and every revenue figure in the app and in the admin console
+      // counts leads with `status == 'closed_won'` — so a buyer could request a
+      // quote and then book $30 of vendor-facing revenue against that vendor
+      // from their own phone, with the vendor never involved. Conversion is the
+      // vendor's call to make, because the vendor is the one who pays for it.
+      allow update: if isAdmin()
+                    || (isParty()
+                        && !touchedKeys().hasAny(serverOwnedLeadFields())
+                        && (!touchedKeys().hasAny(['status']) || matchesId('vendorId')));
+
+      allow delete: if isAdmin();
+    }
+
+    // ─── fraudFlags ──────────────────────────────────────────────────────────
+    // Written by fraud-detection Cloud Functions; only admins can see or resolve.
+    match /fraudFlags/{flagId} {
+      allow read: if isAdmin();
+      // Resolution goes through the `resolveFraudFlag` callable so that every
+      // resolution lands in the audit log. A direct client update would let an
+      // admin clear a flag with no record of who cleared it.
+      allow write: if false;
+    }
+
+    // ─── deals ───────────────────────────────────────────────────────────────
+    // A buyer's claimed closing-gift discounts. Readable by the buyer it belongs
+    // to; created and expired by Cloud Functions so the discount amount and
+    // expiry cannot be edited from a device.
+    match /deals/{dealId} {
+      allow get, list: if isSignedIn()
+                       && (resource.data.buyerUid == request.auth.uid || isAdmin());
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ─── tips ────────────────────────────────────────────────────────────────
+    // Seasonal and closing tips authored by a realtor. Any signed-in user may
+    // read them; only the author may edit their own.
+    //
+    // `update`/`delete` stay keyed on `authorUid` rather than on role, so tips
+    // written under the retired inspector role remain editable by whoever
+    // wrote them instead of becoming orphaned content only an admin can touch.
+    match /tips/{tipId} {
+      allow read: if isSignedIn();
+
+      allow create: if isSignedIn()
+                    && myRole() in ['realtor', 'admin']
+                    && request.resource.data.authorUid == request.auth.uid;
+
+      allow update, delete: if isAdmin()
+                            || (isSignedIn() && resource.data.authorUid == request.auth.uid);
+    }
+
+    // ─── invites ─────────────────────────────────────────────────────────────
+    // Buyer invite codes. Deliberately unreadable from a client: a readable
+    // invites collection would let anyone enumerate codes and attach themselves
+    // to someone else's realtor. Issue and redeem go through Cloud Functions
+    // (`createInvite`, `validateInvite`, `redeemInvite`), which use the Admin SDK.
+    //
+    // The one exception is the issuer listing their own codes, so a realtor can
+    // see which invites they have handed out.
+    match /invites/{code} {
+      allow list: if isAdmin()
+                  || (isSignedIn() && resource.data.createdByUid == request.auth.uid);
+      allow get:  if isAdmin();
+      allow write: if false;
+    }
+
+    // ─── territories ─────────────────────────────────────────────────────────
+    // The exclusive-territory registry: one document per service+metro, with a
+    // deterministic id (`{serviceId}__{metro}`). Exclusivity is enforced by that
+    // id plus a `create`-only write in the `approveVendor` Cloud Function — a
+    // second claim on the same key fails rather than silently overwriting.
+    //
+    // Readable by any signed-in user so a vendor can see their own holding;
+    // writable only by the server.
+    match /territories/{key} {
+      allow read:  if isSignedIn();
+      allow write: if false;
+    }
+
+    // ─── nrdsRegistry ────────────────────────────────────────────────────────
+    // One document per claimed NRDS id, keyed on the id itself, written only by
+    // `approveUser` inside the approval transaction. The deterministic id plus
+    // a transactional write is what makes the id unique — Firestore rules
+    // cannot query other documents, so uniqueness is not expressible here, and
+    // the duplicate warning in the approval queue is advisory by comparison.
+    //
+    // Admin-read, not signed-in-read, which is where this differs from
+    // `territories` above. A territory holding is public information — it is
+    // the thing vendors are sold. An NRDS id is a membership identifier tied to
+    // a named person, and a signed-in-readable registry would let any account
+    // enumerate every realtor's id and the name attached to it.
+    match /nrdsRegistry/{nrdsId} {
+      allow read:  if isAdmin();
+      allow write: if false;
+    }
+
+    // ─── auditLog ────────────────────────────────────────────────────────────
+    // Append-only history of consequential admin actions. Admin-readable so the
+    // console can show it; never client-writable, or the log could be forged or
+    // erased by whoever it incriminates.
+    match /auditLog/{eventId} {
+      allow read:  if isAdmin();
+      allow write: if false;
+    }
+
+    // ─── rateLimits ──────────────────────────────────────────────────────────
+    // Abuse counters owned by Cloud Functions. Client-writable counters would
+    // let a caller reset its own limit.
+    match /rateLimits/{key} {
+      allow read, write: if false;
+    }
+
+    // ─── otps ────────────────────────────────────────────────────────────────
+    // Server-only. Client-readable OTPs are an authentication bypass: anyone
+    // could read the code for any phone number and verify as that person.
+    match /otps/{phoneKey} {
+      allow read, write: if false;
+    }
+
+    // ─── Default deny ────────────────────────────────────────────────────────
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "name": "rsc-emulator-tests",
+  "private": true,
+  "description": "Emulator-backed tests. Kept in its own package because @firebase/rules-unit-testing peers on firebase v11 while the app uses v12.",
+  "scripts": {
+    "test": "npm run build:functions && node launch-readiness.test.js && npm run seed && node firestore.rules.test.js && node auth-flow.test.js && node admin-console.test.js && node account-deletion.test.js && node web-console.test.js && node security-hardening.test.js",
+    "hardening": "npm run build:functions && node security-hardening.test.js",
+    "rules": "node firestore.rules.test.js",
+    "flow": "node auth-flow.test.js",
+    "admin": "npm run build:functions && node admin-console.test.js",
+    "build:functions": "cd ../../functions && ./node_modules/.bin/tsc",
+    "deletion": "npm run build:functions && node account-deletion.test.js",
+    "launch": "npm run build:functions && node launch-readiness.test.js",
+    "seed": "GCLOUD_PROJECT=homehub-49c95 FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:9099 node ../../scripts/seed.js",
+    "web": "node web-console.test.js"
+  },
+  "dependencies": {
+    "@firebase/rules-unit-testing": "^4.0.1",
+    "firebase": "^11.10.0"
+  }
+}
