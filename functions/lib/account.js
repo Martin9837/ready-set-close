@@ -35,16 +35,21 @@ var __importStar = (this && this.__importStar) || (function () {
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
-var _a;
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.exportMyData = exports.requestAccountDeletion = void 0;
 const functions = __importStar(require("firebase-functions"));
 const admin = __importStar(require("firebase-admin"));
 const stripe_1 = __importDefault(require("stripe"));
 const firestore_1 = require("firebase-admin/firestore");
-const STRIPE_SECRET = ((_a = functions.config().stripe) === null || _a === void 0 ? void 0 : _a.secret_key)
-    || process.env.STRIPE_SECRET_KEY
-    || '';
+// Read per call. A Secret Manager value only reaches containers whose function
+// declared it, so a module-level capture freezes '' everywhere else — see the
+// SECRETS block in index.ts.
+const stripeSecret = () => {
+    var _a;
+    return ((_a = functions.config().stripe) === null || _a === void 0 ? void 0 : _a.secret_key)
+        || process.env.STRIPE_SECRET_KEY
+        || '';
+};
 /**
  * Cancel a departing user's subscription before their records are deleted.
  *
@@ -61,13 +66,13 @@ async function cancelSubscriptionForDeletion(uid, user) {
     const subscriptionId = typeof user.subscriptionId === 'string' ? user.subscriptionId : '';
     if (!subscriptionId)
         return 'no subscription on file';
-    if (!STRIPE_SECRET) {
+    if (!stripeSecret()) {
         // Stripe is not configured yet, so there is nothing live to cancel.
         functions.logger.warn('[requestAccountDeletion] Stripe unconfigured; not cancelling', { uid });
         return 'Stripe not configured';
     }
     try {
-        const stripe = new stripe_1.default(STRIPE_SECRET, { apiVersion: '2023-10-16' });
+        const stripe = new stripe_1.default(stripeSecret(), { apiVersion: '2023-10-16' });
         await stripe.subscriptions.cancel(subscriptionId);
         functions.logger.info('[requestAccountDeletion] subscription cancelled', { uid, subscriptionId });
         return 'subscription cancelled';
@@ -151,8 +156,10 @@ const EXPORT_LIMIT = 1000;
  * The last remaining admin cannot delete themselves: a platform with no operator
  * can never approve another account, which would strand every future signup.
  */
-exports.requestAccountDeletion = functions.https.onCall(async (data, context) => {
-    var _a;
+exports.requestAccountDeletion = functions
+    .runWith({ secrets: ['STRIPE_SECRET_KEY'] })
+    .https.onCall(async (data, context) => {
+    var _a, _b, _c;
     if (!context.auth) {
         throw new functions.https.HttpsError('unauthenticated', 'Must be signed in.');
     }
@@ -185,10 +192,39 @@ exports.requestAccountDeletion = functions.https.onCall(async (data, context) =>
     for (let i = 0; i < leadSnap.docs.length; i += BATCH_LIMIT) {
         const batch = db().batch();
         for (const doc of leadSnap.docs.slice(i, i + BATCH_LIMIT)) {
+            // The field names matter more than they look.
+            //
+            // This cleared `clientName`/`clientPhone`/`clientEmail` — HomeHub-era
+            // names that `requestQuote` has never written — while leaving
+            // `buyerEmail` and `propertyAddress`, which it does. So a buyer who
+            // deleted their account left the assigned vendor and the referring
+            // realtor holding their email address and full street address on a
+            // record kept for seven years.
+            //
+            // That is an erasure failure under GDPR Art.17 and CCPA 1798.105, and the
+            // privacy policy states the opposite in terms: name, phone and email
+            // removed, street address reduced to a postcode. A house address
+            // re-identifies a person on its own, so leaving it undoes the whole
+            // exercise.
+            //
+            // The postcode is kept deliberately rather than nulled: the vendor's
+            // historical record of which markets they served is the legitimate
+            // interest this retention rests on, and a postcode carries that without
+            // identifying anybody.
+            const address = typeof doc.data().propertyAddress === 'string'
+                ? doc.data().propertyAddress
+                : '';
+            const postcode = (_c = (_b = address.match(/\b\d{5}(?:-\d{4})?\b/)) === null || _b === void 0 ? void 0 : _b[0]) !== null && _c !== void 0 ? _c : '';
             batch.update(doc.ref, {
                 buyerUid: null,
                 buyerName: 'Deleted user',
                 buyerPhone: null,
+                buyerEmail: null,
+                propertyAddress: postcode,
+                walkThrough: null,
+                closingDate: null,
+                // Legacy HomeHub field names. Retained in the clear-list because
+                // documents written before the RSC rename still carry them.
                 clientName: 'Deleted user',
                 clientPhone: null,
                 clientEmail: null,

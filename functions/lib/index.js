@@ -35,9 +35,8 @@ var __importStar = (this && this.__importStar) || (function () {
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
-var _a, _b, _c, _d, _e, _f, _g;
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.exportMyData = exports.requestAccountDeletion = exports.cancelSubscription = exports.stripeWebhook = exports.createCheckoutSession = exports.reassignTerritory = exports.resolveFraudFlag = exports.setUserSuspended = exports.rejectUser = exports.approveUser = exports.setUserRole = exports.claimFirstAdmin = exports.syncPublicProfile = exports.redeemInvite = exports.validateInvite = exports.createInvite = exports.onLeadCreated = exports.requestQuote = exports.verifyProperty = exports.sendSMS = exports.verifyOTP = exports.sendOTP = void 0;
+exports.exportMyData = exports.requestAccountDeletion = exports.cancelSubscription = exports.stripeWebhook = exports.createCheckoutSession = exports.reassignTerritory = exports.resolveFraudFlag = exports.setUserSuspended = exports.rejectUser = exports.approveUser = exports.setUserRole = exports.claimFirstAdmin = exports.syncPublicProfile = exports.redeemInvite = exports.validateInvite = exports.createInvite = exports.onLeadCreated = exports.requestQuote = exports.verifyProperty = exports.sendSMS = exports.verifyOTP = exports.sendOTP = exports.SECRETS = void 0;
 const functions = __importStar(require("firebase-functions"));
 const admin = __importStar(require("firebase-admin"));
 // Imported from the subpath rather than reached through `admin.firestore.*`:
@@ -50,18 +49,53 @@ const twilio_1 = __importDefault(require("twilio"));
 const stripe_1 = __importDefault(require("stripe"));
 admin.initializeApp();
 const db = admin.firestore();
-// ─── Twilio config ────────────────────────────────────────────────────────────
-const TWILIO_SID = ((_a = functions.config().twilio) === null || _a === void 0 ? void 0 : _a.account_sid) || process.env.TWILIO_ACCOUNT_SID || '';
-const TWILIO_TOKEN = ((_b = functions.config().twilio) === null || _b === void 0 ? void 0 : _b.auth_token) || process.env.TWILIO_AUTH_TOKEN || '';
-const TWILIO_VERIFY = ((_c = functions.config().twilio) === null || _c === void 0 ? void 0 : _c.verify_sid) || process.env.TWILIO_VERIFY_SID || '';
-const TWILIO_FROM = ((_d = functions.config().twilio) === null || _d === void 0 ? void 0 : _d.phone_number) || process.env.TWILIO_PHONE_NUMBER || '';
-// ─── Stripe config ────────────────────────────────────────────────────────────
-const STRIPE_SECRET = ((_e = functions.config().stripe) === null || _e === void 0 ? void 0 : _e.secret_key) || process.env.STRIPE_SECRET_KEY || '';
-// Stripe price IDs for sandbox — replace with your real price IDs from Stripe dashboard
-const PRICE_BASIC = ((_f = functions.config().stripe) === null || _f === void 0 ? void 0 : _f.price_basic) || process.env.STRIPE_PRICE_BASIC || 'price_test_basic';
-const PRICE_PRO = ((_g = functions.config().stripe) === null || _g === void 0 ? void 0 : _g.price_pro) || process.env.STRIPE_PRICE_PRO || 'price_test_pro';
-const twilioClient = (0, twilio_1.default)(TWILIO_SID, TWILIO_TOKEN);
-const stripe = new stripe_1.default(STRIPE_SECRET, { apiVersion: '2023-10-16' });
+// ─── Secrets ──────────────────────────────────────────────────────────────────
+//
+// A secret set with `firebase functions:secrets:set NAME` is NOT visible to a
+// function unless that function DECLARES it. Nothing here declared anything, so
+// every credential resolved to the empty string in production no matter how
+// correctly it had been set — and the first casualty was `claimFirstAdmin`,
+// which refuses with "Admin bootstrap is not enabled." when the token is empty.
+// That is the step the runbook calls the one that blocks everything else: no
+// admin, so no approvals, so no vendors, so an empty catalogue.
+//
+// Each export below is attached to the functions that need it via
+// `.runWith({ secrets: [...] })`. Adding a new credential means adding it here
+// AND to every function that reads it; the failure mode for forgetting is an
+// empty string at runtime, not a deploy error.
+//
+// Only genuine secrets belong in Secret Manager. Price ids, the Twilio sending
+// number and APP_URL are public identifiers and live in `functions/.env`
+// instead — see `.env.example`.
+exports.SECRETS = {
+    twilio: ['TWILIO_ACCOUNT_SID', 'TWILIO_AUTH_TOKEN', 'TWILIO_VERIFY_SID'],
+    attom: ['ATTOM_API_KEY'],
+    admin: ['ADMIN_BOOTSTRAP_TOKEN'],
+    stripe: ['STRIPE_SECRET_KEY'],
+};
+// ─── Config accessors ─────────────────────────────────────────────────────────
+//
+// Read lazily, inside the handler, rather than once at module load.
+//
+// A secret is mounted into the environment of the container running a function
+// that declared it, and index.js is loaded in every container — so a top-level
+// `const TWILIO_TOKEN = process.env.TWILIO_AUTH_TOKEN` captures '' in any
+// container whose function did not declare it, and captures it permanently.
+// Reading at call time means the value is whatever the invoking function was
+// actually granted, which is the only thing that is ever correct here.
+//
+// `functions.config()` is kept as a fallback only because an existing
+// deployment may still carry values there. It is the retired v1 runtime config;
+// new values should go to Secret Manager or `.env`.
+const cfg = () => functions.config();
+const twilioSid = () => { var _a; return ((_a = cfg().twilio) === null || _a === void 0 ? void 0 : _a.account_sid) || process.env.TWILIO_ACCOUNT_SID || ''; };
+const twilioToken = () => { var _a; return ((_a = cfg().twilio) === null || _a === void 0 ? void 0 : _a.auth_token) || process.env.TWILIO_AUTH_TOKEN || ''; };
+const twilioVerify = () => { var _a; return ((_a = cfg().twilio) === null || _a === void 0 ? void 0 : _a.verify_sid) || process.env.TWILIO_VERIFY_SID || ''; };
+const twilioFrom = () => { var _a; return ((_a = cfg().twilio) === null || _a === void 0 ? void 0 : _a.phone_number) || process.env.TWILIO_PHONE_NUMBER || ''; };
+const stripeSecret = () => { var _a; return ((_a = cfg().stripe) === null || _a === void 0 ? void 0 : _a.secret_key) || process.env.STRIPE_SECRET_KEY || ''; };
+/** Built per invocation. Cheap, and avoids binding a client to an empty key. */
+const twilioClient = () => (0, twilio_1.default)(twilioSid(), twilioToken());
+const stripeClient = () => new stripe_1.default(stripeSecret(), { apiVersion: '2023-10-16' });
 // ─── Abuse controls ───────────────────────────────────────────────────────────
 //
 // Every Twilio message costs money and every SMS goes to a real person's phone,
@@ -103,14 +137,14 @@ async function enforceRateLimit(key, limit, windowSeconds) {
 // Intentionally callable while unauthenticated: phone verification happens
 // during signup, before an account exists. Protected by per-number and
 // per-caller rate limits instead of an auth check.
-exports.sendOTP = functions.https.onCall(async (data, context) => {
+exports.sendOTP = functions.runWith({ secrets: [...exports.SECRETS.twilio] }).https.onCall(async (data, context) => {
     var _a, _b, _c;
     const phoneNumber = assertValidPhone(data === null || data === void 0 ? void 0 : data.phoneNumber);
     const caller = (_c = (_b = (_a = context.auth) === null || _a === void 0 ? void 0 : _a.uid) !== null && _b !== void 0 ? _b : context.rawRequest.ip) !== null && _c !== void 0 ? _c : 'unknown';
     await enforceRateLimit(`otp_send_num_${phoneNumber}`, 5, 60 * 60);
     await enforceRateLimit(`otp_send_ip_${caller}`, 15, 60 * 60);
     try {
-        await twilioClient.verify.v2.services(TWILIO_VERIFY).verifications.create({
+        await twilioClient().verify.v2.services(twilioVerify()).verifications.create({
             to: phoneNumber, channel: 'sms',
         });
         return { success: true };
@@ -124,7 +158,7 @@ exports.sendOTP = functions.https.onCall(async (data, context) => {
 // ─── Verify OTP ───────────────────────────────────────────────────────────────
 // Rate-limited per number so a 6-digit code cannot be brute-forced (10^6 space,
 // but 10 tries/hour makes that hopeless).
-exports.verifyOTP = functions.https.onCall(async (data) => {
+exports.verifyOTP = functions.runWith({ secrets: [...exports.SECRETS.twilio] }).https.onCall(async (data) => {
     const phoneNumber = assertValidPhone(data === null || data === void 0 ? void 0 : data.phoneNumber);
     const code = typeof (data === null || data === void 0 ? void 0 : data.code) === 'string' ? data.code : '';
     if (!/^\d{4,10}$/.test(code)) {
@@ -132,7 +166,7 @@ exports.verifyOTP = functions.https.onCall(async (data) => {
     }
     await enforceRateLimit(`otp_check_${phoneNumber}`, 10, 60 * 60);
     try {
-        const check = await twilioClient.verify.v2.services(TWILIO_VERIFY).verificationChecks.create({
+        const check = await twilioClient().verify.v2.services(twilioVerify()).verificationChecks.create({
             to: phoneNumber, code,
         });
         return { valid: check.status === 'approved' };
@@ -147,7 +181,7 @@ exports.verifyOTP = functions.https.onCall(async (data) => {
 // Requires auth: this one is only ever used by a signed-in realtor contacting
 // their own buyer. Previously it had no guard, so anyone who knew the project ID
 // could send arbitrary texts to arbitrary numbers on our Twilio bill.
-exports.sendSMS = functions.https.onCall(async (data, context) => {
+exports.sendSMS = functions.runWith({ secrets: [...exports.SECRETS.twilio] }).https.onCall(async (data, context) => {
     if (!context.auth) {
         throw new functions.https.HttpsError('unauthenticated', 'Must be signed in.');
     }
@@ -172,7 +206,7 @@ exports.sendSMS = functions.https.onCall(async (data, context) => {
     }
     await enforceRateLimit(`sms_${context.auth.uid}`, 50, 24 * 60 * 60);
     try {
-        await twilioClient.messages.create({ body: message, from: TWILIO_FROM, to });
+        await twilioClient().messages.create({ body: message, from: twilioFrom(), to });
         functions.logger.info('[sendSMS] sent', { uid: context.auth.uid });
         return { success: true };
     }
@@ -183,7 +217,7 @@ exports.sendSMS = functions.https.onCall(async (data, context) => {
 });
 // ─── Property verification (ATTOM) ────────────────────────────────────────────
 // Moved server-side so the billable ATTOM key stops shipping in the app bundle.
-exports.verifyProperty = functions.https.onCall(async (data, context) => {
+exports.verifyProperty = functions.runWith({ secrets: [...exports.SECRETS.attom] }).https.onCall(async (data, context) => {
     var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s, _t, _u, _v, _w, _x, _y, _z, _0;
     if (!context.auth) {
         throw new functions.https.HttpsError('unauthenticated', 'Must be signed in.');
@@ -194,7 +228,7 @@ exports.verifyProperty = functions.https.onCall(async (data, context) => {
         throw new functions.https.HttpsError('invalid-argument', 'address and zip are required.');
     }
     await enforceRateLimit(`attom_${context.auth.uid}`, 100, 24 * 60 * 60);
-    const apiKey = ((_a = functions.config().attom) === null || _a === void 0 ? void 0 : _a.api_key) || process.env.ATTOM_API_KEY || '';
+    const apiKey = ((_a = cfg().attom) === null || _a === void 0 ? void 0 : _a.api_key) || process.env.ATTOM_API_KEY || '';
     if (!apiKey) {
         functions.logger.error('[verifyProperty] ATTOM key not configured');
         return null;
@@ -355,7 +389,7 @@ async function getOrCreateStripeCustomer(uid, email, name) {
     if (userData.stripeCustomerId) {
         return userData.stripeCustomerId;
     }
-    const customer = await stripe.customers.create({ email, name, metadata: { uid } });
+    const customer = await stripeClient().customers.create({ email, name, metadata: { uid } });
     await userRef.update({ stripeCustomerId: customer.id });
     return customer.id;
 }
@@ -667,12 +701,12 @@ async function audit(entry) {
  *   firebase functions:config:set admin.bootstrap_token="$(openssl rand -hex 24)"
  *   firebase functions:config:unset admin.bootstrap_token
  */
-exports.claimFirstAdmin = functions.https.onCall(async (data, context) => {
+exports.claimFirstAdmin = functions.runWith({ secrets: [...exports.SECRETS.admin] }).https.onCall(async (data, context) => {
     var _a, _b, _c;
     if (!context.auth) {
         throw new functions.https.HttpsError('unauthenticated', 'Create an account and sign in first.');
     }
-    const expected = ((_a = functions.config().admin) === null || _a === void 0 ? void 0 : _a.bootstrap_token)
+    const expected = ((_a = cfg().admin) === null || _a === void 0 ? void 0 : _a.bootstrap_token)
         || process.env.ADMIN_BOOTSTRAP_TOKEN
         || '';
     if (!expected) {

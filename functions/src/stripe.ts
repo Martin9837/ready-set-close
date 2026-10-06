@@ -41,14 +41,32 @@ function db(): Firestore {
 }
 
 // ─── Config ───────────────────────────────────────────────────────────────────
-const STRIPE_SECRET  = functions.config().stripe?.secret_key     || process.env.STRIPE_SECRET_KEY     || '';
-const WEBHOOK_SECRET = functions.config().stripe?.webhook_secret || process.env.STRIPE_WEBHOOK_SECRET || '';
-const APP_URL        = functions.config().app?.url               || process.env.APP_URL               || 'https://readysetclose.app';
+//
+// Read per call, not captured at module load. A Secret Manager value is mounted
+// only into containers whose function declared it via `.runWith({ secrets })`,
+// and index.js loads in every container — so a module-level capture freezes ''
+// for any function that did not declare the secret, permanently. See the
+// SECRETS block in index.ts for the full explanation.
+const stripeSecret  = () => functions.config().stripe?.secret_key     || process.env.STRIPE_SECRET_KEY     || '';
+const webhookSecret = () => functions.config().stripe?.webhook_secret || process.env.STRIPE_WEBHOOK_SECRET || '';
+const appUrl        = () => functions.config().app?.url               || process.env.APP_URL               || 'https://readysetclose.app';
 
-const stripe = new Stripe(STRIPE_SECRET, { apiVersion: '2023-10-16' });
+/** Secrets every billing function must declare. Price ids are not secrets. */
+export const STRIPE_SECRETS = ['STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET'] as const;
 
-/** Is billing configured at all? */
-export const STRIPE_CONFIGURED = STRIPE_SECRET.length > 0;
+/**
+ * Free trial granted on every plan, in days.
+ *
+ * Set from the app's own marketing: all five plan CTAs say "1st Month Free".
+ * Zero here means the first payment is taken immediately, which is what the
+ * code did before — on a button that promised otherwise.
+ */
+const TRIAL_DAYS = 30;
+
+const stripeClient = () => new Stripe(stripeSecret(), { apiVersion: '2023-10-16' });
+
+/** Is billing configured at all? Evaluated per call, for the reason above. */
+export const isStripeConfigured = (): boolean => stripeSecret().length > 0;
 
 /**
  * Fail fast, and legibly, when Stripe has not been wired up yet.
@@ -59,7 +77,7 @@ export const STRIPE_CONFIGURED = STRIPE_SECRET.length > 0;
  * honest behaviour is to tell the caller billing is not live yet.
  */
 function assertStripeConfigured(): void {
-  if (STRIPE_CONFIGURED) return;
+  if (isStripeConfigured()) return;
   throw new functions.https.HttpsError(
     'failed-precondition',
     'Payments are not set up yet. Please check back shortly.',
@@ -257,7 +275,7 @@ async function getOrCreateStripeCustomer(
     return user.stripeCustomerId;
   }
 
-  const customer = await stripe.customers.create({
+  const customer = await stripeClient().customers.create({
     email:    user.email ?? undefined,
     name:     user.name ?? undefined,
     metadata: { uid },
@@ -280,7 +298,7 @@ async function getOrCreateStripeCustomer(
  * The plan is validated against the caller's own role here rather than trusted
  * from the client, so a vendor cannot check out on a $19.99 realtor plan.
  */
-export const createCheckoutSession = functions.https.onCall(async (data, context) => {
+export const createCheckoutSession = functions.runWith({ secrets: [...STRIPE_SECRETS] }).https.onCall(async (data, context) => {
   assertStripeConfigured();
 
   if (!context.auth) {
@@ -330,7 +348,7 @@ export const createCheckoutSession = functions.https.onCall(async (data, context
   try {
     const customerId = await getOrCreateStripeCustomer(uid, me);
 
-    const session = await stripe.checkout.sessions.create({
+    const session = await stripeClient().checkout.sessions.create({
       mode:                'subscription',
       customer:            customerId,
       line_items:          [{ price: priceId, quantity: 1 }],
@@ -339,9 +357,23 @@ export const createCheckoutSession = functions.https.onCall(async (data, context
       // Copied onto the subscription too: `customer.subscription.*` events carry
       // no session, so without this the webhook can only find the owner by
       // reverse-looking-up stripeCustomerId.
-      subscription_data:   { metadata: { uid, plan } },
-      success_url:         `${APP_URL}/billing/success?session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url:          `${APP_URL}/billing/cancelled`,
+      subscription_data:   {
+        metadata: { uid, plan },
+        // Every CTA in the app reads "1st Month Free" — all five plans, plus
+        // the paywall footnote — and nothing here requested a trial, so the
+        // card was charged in full the moment someone tapped a button that
+        // said free. That is a chargeback and a complaint on day one, and it
+        // contradicts the Terms, which contain no trial clause.
+        //
+        // Honouring the published promise is the side of this that cannot harm
+        // a customer, so the code now matches the copy. If the intent was to
+        // charge immediately, change this to 0 AND strike "1st Month Free"
+        // from the five CTAs in src/data/rscData.ts and the PricingScreen
+        // footnote — the two have to move together, whichever way they go.
+        trial_period_days: TRIAL_DAYS,
+      },
+      success_url:         `${appUrl()}/billing/success?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url:          `${appUrl()}/billing/cancelled`,
     });
 
     functions.logger.info('[createCheckoutSession] created', {
@@ -622,7 +654,7 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session): Promis
   // The session only says the sale happened. Status and period live on the
   // subscription, so read it rather than assuming 'active' — a session can
   // complete while the first charge is still processing.
-  const sub     = await stripe.subscriptions.retrieve(subscriptionId);
+  const sub     = await stripeClient().subscriptions.retrieve(subscriptionId);
   const applied = await applySubscription(uid, sub);
   if (!applied) return;
 
@@ -669,7 +701,7 @@ async function handleInvoiceEvent(type: string, invoice: Stripe.Invoice): Promis
     return;
   }
 
-  const sub = await stripe.subscriptions.retrieve(subscriptionId);
+  const sub = await stripeClient().subscriptions.retrieve(subscriptionId);
   const uid = await resolveUid(sub);
   if (!uid) {
     functions.logger.warn('[stripeWebhook] no account for invoice', {
@@ -706,10 +738,10 @@ async function handleInvoiceEvent(type: string, invoice: Stripe.Invoice): Promis
  *     non-2xx and on its own schedule, and replaying a renewal would double it
  *     in the revenue roll-up.
  */
-export const stripeWebhook = functions.https.onRequest(async (req, res) => {
+export const stripeWebhook = functions.runWith({ secrets: [...STRIPE_SECRETS] }).https.onRequest(async (req, res) => {
   const signature = req.headers['stripe-signature'];
 
-  if (!WEBHOOK_SECRET) {
+  if (!webhookSecret()) {
     functions.logger.error('[stripeWebhook] webhook secret not configured');
     res.status(400).send('Webhook not configured.');
     return;
@@ -722,7 +754,7 @@ export const stripeWebhook = functions.https.onRequest(async (req, res) => {
 
   let event: Stripe.Event;
   try {
-    event = stripe.webhooks.constructEvent(req.rawBody, signature, WEBHOOK_SECRET);
+    event = stripeClient().webhooks.constructEvent(req.rawBody, signature, webhookSecret());
   } catch (e: any) {
     functions.logger.error('[stripeWebhook] signature verification failed', { message: e.message });
     res.status(400).send('Invalid signature.');
@@ -801,7 +833,7 @@ export const stripeWebhook = functions.https.onRequest(async (req, res) => {
  * `customer.subscription.deleted` when the period actually ends, and the webhook
  * is the only writer of subscription state.
  */
-export const cancelSubscription = functions.https.onCall(async (_data, context) => {
+export const cancelSubscription = functions.runWith({ secrets: [...STRIPE_SECRETS] }).https.onCall(async (_data, context) => {
   assertStripeConfigured();
 
   if (!context.auth) {
@@ -824,7 +856,7 @@ export const cancelSubscription = functions.https.onCall(async (_data, context) 
 
   let sub: Stripe.Subscription;
   try {
-    sub = await stripe.subscriptions.update(subscriptionId, { cancel_at_period_end: true });
+    sub = await stripeClient().subscriptions.update(subscriptionId, { cancel_at_period_end: true });
   } catch (e: any) {
     functions.logger.error('[cancelSubscription] Stripe error', {
       uid, subscriptionId, message: e.message,

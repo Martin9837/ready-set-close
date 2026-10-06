@@ -74,6 +74,14 @@ async function main() {
     await setDoc(doc(db, 'users/declined'), {
       role: 'realtor', approved: false, rejected: true, rejectionReason: 'Could not verify licence',
     });
+    await setDoc(doc(db, 'users/pendingR'),   { role: 'realtor', approved: false });
+    await setDoc(doc(db, 'users/suspendedR'), { role: 'realtor', approved: true, suspended: true });
+    // Section G needs its own declined fixture: section C ends with an admin
+    // reversing `users/declined`, so by the time G runs that account is
+    // approved and in good standing. Reusing it tested nothing.
+    await setDoc(doc(db, 'users/declinedG'), {
+      role: 'realtor', approved: false, rejected: true,
+    });
 
     // `verified` seeded FALSE deliberately. The escalation worth testing is
     // false -> true; seeding true and re-writing true is a no-op that diff()
@@ -332,6 +340,60 @@ async function main() {
     assertFails(setDoc(doc(admin, 'nrdsRegistry/666666666'), {
       nrdsId: '666666666', uid: 'someone',
     })));
+
+  // ── G. Tips are vetted, shaped, and attributable ──────────────────────────
+  section('G. The tips collection cannot be used as an open megaphone');
+
+  const pendingR   = env.authenticatedContext('pendingR').firestore();
+  const suspendedR = env.authenticatedContext('suspendedR').firestore();
+
+  const tip = (extra) => ({
+    authorUid: 'realA', author: 'Dana Reed', initials: 'DR',
+    title: 'Clear your gutters', body: 'Before the first freeze.',
+    category: 'SEASONAL', date: 'Oct 1', ...extra,
+  });
+
+  await t('an approved realtor CAN publish a tip', () =>
+    assertSucceeds(setDoc(doc(realtor, 'tips/t1'), tip())));
+
+  await t('a PENDING realtor cannot publish before anyone has vetted them', () =>
+    assertFails(setDoc(doc(pendingR, 'tips/t2'), tip({ authorUid: 'pendingR' }))));
+
+  await t('a SUSPENDED realtor loses the megaphone, not just the dashboard', () =>
+    assertFails(setDoc(doc(suspendedR, 'tips/t3'), tip({ authorUid: 'suspendedR' }))));
+
+  await t('a DECLINED applicant cannot publish', () =>
+    assertFails(setDoc(
+      doc(env.authenticatedContext('declinedG').firestore(), 'tips/t4'),
+      tip({ authorUid: 'declinedG' }),
+    )));
+
+  await t('a buyer cannot publish at all', () =>
+    assertFails(setDoc(doc(buyer, 'tips/t5'), tip({ authorUid: 'buyerA' }))));
+
+  await t('nobody can publish under another realtor\'s name', () =>
+    assertFails(setDoc(doc(vendor, 'tips/t6'), tip())));
+
+  await t('arbitrary fields are rejected — the body is not a free-form document', () =>
+    // Was unconstrained: any shape, any size, readable by every signed-in user.
+    assertFails(setDoc(doc(realtor, 'tips/t7'), tip({
+      link: 'https://example.com', verified: true, sponsored: true,
+    }))));
+
+  await t('an author CAN edit their own tip', () =>
+    assertSucceeds(updateDoc(doc(realtor, 'tips/t1'), { body: 'Before the first hard freeze.' })));
+
+  await t('...but CANNOT hand authorship to another realtor', () =>
+    // The update rule keyed on the EXISTING authorUid and did not pin the new
+    // one, so a tip could be reassigned and published under someone else's
+    // name, to their buyers.
+    assertFails(updateDoc(doc(realtor, 'tips/t1'), { authorUid: 'realtor2' })));
+
+  await t('...nor smuggle a new field in through an edit', () =>
+    assertFails(updateDoc(doc(realtor, 'tips/t1'), { sponsored: true })));
+
+  await t('an admin can still moderate', () =>
+    assertSucceeds(updateDoc(doc(admin, 'tips/t1'), { title: 'Gutters' })));
 
   await env.cleanup();
 

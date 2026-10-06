@@ -461,14 +461,58 @@ service cloud.firestore {
     // written under the retired inspector role remain editable by whoever
     // wrote them instead of becoming orphaned content only an admin can touch.
     match /tips/{tipId} {
+      /**
+       * Exactly the fields `toTip` reads, plus the two the query needs.
+       *
+       * An allow-list, because the deny-list shape here was the third instance
+       * of the bug that already bit `users` and `vendors`: create checked only
+       * the caller's role and `authorUid`, so the document body was entirely
+       * unconstrained. Since a signup self-asserts `role: 'realtor'` with no
+       * vetting, anyone who could open an account could write documents of any
+       * shape and size into a collection every signed-in user can read.
+       */
+      function onlyTipFields() {
+        return request.resource.data.keys().hasOnly([
+          'authorUid', 'author', 'initials',
+          'title', 'body', 'category', 'date', 'publishedAt',
+        ]);
+      }
+
+      /**
+       * Vetted, in good standing, and writing under their own name.
+       *
+       * The approval and suspension checks are the point: without them a
+       * pending applicant could publish before anyone had looked at them, and
+       * a realtor suspended for abuse could carry on publishing — the
+       * suspension would take their dashboard away and leave their megaphone.
+       */
+      function mayAuthorTips() {
+        return myRole() == 'admin' || (
+          myRole() == 'realtor'
+          && myField('approved',  false) == true
+          && myField('suspended', false) != true
+          && myField('rejected',  false) != true
+        );
+      }
+
       allow read: if isSignedIn();
 
       allow create: if isSignedIn()
-                    && myRole() in ['realtor', 'admin']
-                    && request.resource.data.authorUid == request.auth.uid;
+                    && mayAuthorTips()
+                    && request.resource.data.authorUid == request.auth.uid
+                    && onlyTipFields();
 
-      allow update, delete: if isAdmin()
-                            || (isSignedIn() && resource.data.authorUid == request.auth.uid);
+      // `authorUid` is pinned on update. It used to be writable, and the rule
+      // keyed on the EXISTING value — so an author could hand a document to
+      // another realtor and publish under their name, to their buyers.
+      allow update: if isAdmin()
+                    || (isSignedIn()
+                        && resource.data.authorUid == request.auth.uid
+                        && request.resource.data.authorUid == request.auth.uid
+                        && onlyTipFields());
+
+      allow delete: if isAdmin()
+                    || (isSignedIn() && resource.data.authorUid == request.auth.uid);
     }
 
     // ─── invites ─────────────────────────────────────────────────────────────
