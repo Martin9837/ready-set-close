@@ -111,14 +111,31 @@ const json = (status: number, body: unknown) => new Response(JSON.stringify(body
  * invocations, not endpoints, so there is no cost argument for splitting them,
  * and a single bundle means one cold start to warm rather than twenty.
  */
+/**
+ * Endpoints that may also be reached with GET.
+ *
+ * Everything else is POST-only, and deliberately so: a callable that changes
+ * state should not be triggerable by a URL in an image tag or a link someone
+ * clicks. But a liveness check is the one thing people and uptime monitors
+ * reach for with a browser, and answering it with "POST only" reads as an
+ * outage when the service is in fact fine.
+ */
+const GET_ALLOWED = new Set(['health']);
+
 export function createHandler(impls: Record<string, CallableImpl>) {
   return async (req: Request): Promise<Response> => {
     if (req.method === 'OPTIONS') return json(204, null);
-    if (req.method !== 'POST') {
-      return json(405, { error: { status: 'INVALID_ARGUMENT', message: 'POST only.' } });
-    }
 
     const name = new URL(req.url).pathname.split('/').filter(Boolean).pop() ?? '';
+
+    if (req.method !== 'POST' && !(req.method === 'GET' && GET_ALLOWED.has(name))) {
+      return json(405, {
+        error: {
+          status: 'INVALID_ARGUMENT',
+          message: `Use POST. ${name || 'This endpoint'} is a callable, not a page.`,
+        },
+      });
+    }
     const impl = Object.prototype.hasOwnProperty.call(impls, name) ? impls[name] : undefined;
     if (!impl) {
       return json(404, { error: { status: 'NOT_FOUND', message: `No such function: ${name}` } });
