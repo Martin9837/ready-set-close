@@ -14,6 +14,7 @@
   # Netlify's own bundler from TypeScript source.
   command  = "echo 'backend only — no site build'"
   publish  = "public"
+  functions = "netlify"
 
 [dev]
   # Without this, netlify-cli's framework detection walks up, finds the Expo
@@ -24,10 +25,11 @@
   autoLaunch = false
 
 [functions]
-  # Declared here rather than as `build.functions`. Both forms exist, but only
-  # this one was picked up — with it under [build] the dev server started a
-  # static server and registered no functions at all, silently.
-  directory = "netlify"
+  # NOTE: the functions directory is declared as `build.functions` above, not
+  # here. `[functions] directory` alone was NOT honoured — a deploy with only
+  # that key uploaded the static assets and silently shipped no functions, and
+  # every endpoint 404'd on a deploy that reported success. Verified both ways
+  # against the live site. Keep the key under [build].
 
   # esbuild, so the TypeScript entry point and everything it imports from
   # ../src are bundled together.

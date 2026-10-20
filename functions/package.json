@@ -6,7 +6,9 @@
     "build": "tsc",
     "build:watch": "tsc --watch",
     "deploy": "npm run build && npx firebase-tools deploy --only functions",
-    "serve": "npm run build && npx firebase-tools emulators:start --only functions"
+    "serve": "npm run build && npx firebase-tools emulators:start --only functions",
+    "netlify:dev": "GCLOUD_PROJECT=homehub-49c95 FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:9099 netlify dev --port 8888 --functions netlify --offline",
+    "netlify:deploy": "netlify deploy --prod"
   },
   "engines": {
     "node": "22"
