@@ -53,3 +53,6 @@ functions/.env
 # in the repo root would commit a GCP service-account private key.
 google-play-service-account.json
 *-service-account.json
+
+# Local Netlify folder
+.netlify

@@ -9,7 +9,13 @@ import { randomBytes } from 'crypto';
 import twilio from 'twilio';
 import Stripe from 'stripe';
 
-admin.initializeApp();
+// Initialised in adminApp.ts, not here: Netlify has no default credentials,
+// so the app needs an explicit service-account credential there and the
+// ambient one everywhere else. Importing for the side effect, before any
+// `admin.*` call in this module.
+import './adminApp';
+import type { CallableImpl } from './netlifyAdapter';
+
 const db = admin.firestore();
 
 // ─── Secrets ──────────────────────────────────────────────────────────────────
@@ -810,7 +816,14 @@ async function audit(entry: {
  *   firebase functions:config:set admin.bootstrap_token="$(openssl rand -hex 24)"
  *   firebase functions:config:unset admin.bootstrap_token
  */
-export const claimFirstAdmin = functions.runWith({ secrets: [...SECRETS.admin] }).https.onCall(async (data, context) => {
+/**
+ * Split from its wrapper so the same code can run on Firebase and on Netlify.
+ *
+ * The implementation is a plain `(data, context)` function with no knowledge
+ * of its host. `functions.https.onCall` wraps it below for Firebase;
+ * `netlifyAdapter` wraps it for HTTP. Neither changes a line of the logic.
+ */
+export const claimFirstAdminImpl: CallableImpl = async (data, context) => {
   if (!context.auth) {
     throw new functions.https.HttpsError(
       'unauthenticated', 'Create an account and sign in first.',
@@ -871,7 +884,12 @@ export const claimFirstAdmin = functions.runWith({ secrets: [...SECRETS.admin] }
 
   functions.logger.info('[claimFirstAdmin] promoted', { uid: context.auth.uid });
   return { ok: true };
-});
+};
+
+/** Firebase target. The Netlify target wraps the same impl in netlify/api.ts. */
+export const claimFirstAdmin = functions
+  .runWith({ secrets: [...SECRETS.admin] })
+  .https.onCall(claimFirstAdminImpl);
 
 /**
  * Grant or revoke admin on another account.

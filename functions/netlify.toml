@@ -1,0 +1,47 @@
+# Netlify configuration for the Ready Set Close backend.
+#
+# This site hosts no pages — it exists only to run the Cloud Function
+# implementations as HTTP endpoints, because deploying them to Firebase
+# requires the Blaze plan. Firestore, Auth and the security rules are
+# unaffected and still run on Firebase's free tier.
+#
+# The base is `functions/`, so Netlify shares this package's package.json and
+# node_modules with the Firebase build. One dependency tree, one set of
+# versions, no chance of the two targets drifting.
+
+[build]
+  # Nothing to build: there is no site. The functions are compiled by
+  # Netlify's own bundler from TypeScript source.
+  command  = "echo 'backend only — no site build'"
+  publish  = "public"
+
+[dev]
+  # Without this, netlify-cli's framework detection walks up, finds the Expo
+  # app this backend sits inside, and tries to run `expo start --web` as the
+  # dev server. `#static` says there is no framework — serve `publish` and run
+  # the functions, nothing else.
+  framework  = "#static"
+  autoLaunch = false
+
+[functions]
+  # Declared here rather than as `build.functions`. Both forms exist, but only
+  # this one was picked up — with it under [build] the dev server started a
+  # static server and registered no functions at all, silently.
+  directory = "netlify"
+
+  # esbuild, so the TypeScript entry point and everything it imports from
+  # ../src are bundled together.
+  node_bundler = "esbuild"
+
+  # firebase-admin pulls in gRPC and protobuf definitions that esbuild cannot
+  # trace, so it ships as a plain node_modules dependency instead of being
+  # inlined into the bundle.
+  external_node_modules = ["firebase-admin", "firebase-functions"]
+
+# A bare GET on the site root should say something, rather than 404 into a
+# blank page, if anyone opens the Netlify URL in a browser.
+[[redirects]]
+  from = "/"
+  to   = "/api/health"
+  status = 302
+  force = true
