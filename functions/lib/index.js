@@ -36,7 +36,10 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.exportMyData = exports.requestAccountDeletion = exports.cancelSubscription = exports.stripeWebhook = exports.createCheckoutSession = exports.reassignTerritory = exports.reassignTerritoryImpl = exports.resolveFraudFlag = exports.resolveFraudFlagImpl = exports.setUserSuspended = exports.setUserSuspendedImpl = exports.rejectUser = exports.rejectUserImpl = exports.approveUser = exports.approveUserImpl = exports.setUserRole = exports.setUserRoleImpl = exports.claimFirstAdmin = exports.claimFirstAdminImpl = exports.syncPublicProfile = exports.redeemInvite = exports.redeemInviteImpl = exports.validateInvite = exports.validateInviteImpl = exports.createInvite = exports.createInviteImpl = exports.onLeadCreated = exports.requestQuote = exports.requestQuoteImpl = exports.verifyProperty = exports.verifyPropertyImpl = exports.sendSMS = exports.sendSMSImpl = exports.verifyOTP = exports.verifyOTPImpl = exports.sendOTP = exports.sendOTPImpl = exports.SECRETS = void 0;
+exports.exportMyData = exports.requestAccountDeletion = exports.cancelSubscription = exports.stripeWebhook = exports.createCheckoutSession = exports.reassignTerritory = exports.reassignTerritoryImpl = exports.resolveFraudFlag = exports.resolveFraudFlagImpl = exports.setUserSuspended = exports.setUserSuspendedImpl = exports.rejectUser = exports.rejectUserImpl = exports.approveUser = exports.approveUserImpl = exports.setUserRole = exports.setUserRoleImpl = exports.claimFirstAdmin = exports.claimFirstAdminImpl = exports.syncMyPublicProfile = exports.syncMyPublicProfileImpl = exports.syncPublicProfile = exports.redeemInvite = exports.redeemInviteImpl = exports.validateInvite = exports.validateInviteImpl = exports.createInvite = exports.createInviteImpl = exports.onLeadCreated = exports.requestQuote = exports.requestQuoteImpl = exports.verifyProperty = exports.verifyPropertyImpl = exports.sendSMS = exports.sendSMSImpl = exports.verifyOTP = exports.verifyOTPImpl = exports.sendOTP = exports.sendOTPImpl = exports.SECRETS = void 0;
+exports.stampLeadFees = stampLeadFees;
+exports.writePublicProfile = writePublicProfile;
+exports.syncPublicProfileFor = syncPublicProfileFor;
 const functions = __importStar(require("firebase-functions"));
 const admin = __importStar(require("firebase-admin"));
 // Imported from the subpath rather than reached through `admin.firestore.*`:
@@ -378,6 +381,14 @@ const requestQuoteImpl = async (data, context) => {
         }
     }
     const ref = await db.collection('leads').add(Object.assign(Object.assign(Object.assign({ buyerUid: uid, buyerName, buyerPhone: (_d = (_c = profile.phone) !== null && _c !== void 0 ? _c : buyer.phone) !== null && _d !== void 0 ? _d : '', buyerEmail: (_f = (_e = profile.email) !== null && _e !== void 0 ? _e : buyer.email) !== null && _f !== void 0 ? _f : '', propertyAddress: (_g = profile.address) !== null && _g !== void 0 ? _g : '', walkThrough: (_h = profile.walkThrough) !== null && _h !== void 0 ? _h : '', closingDate: (_j = profile.closingDate) !== null && _j !== void 0 ? _j : '', vendorId: serviceId, vendorUid: (_k = vendor.uid) !== null && _k !== void 0 ? _k : '' }, (referrerUid ? { referrerUid } : {})), (referrerRealtorId ? { realtorId: referrerRealtorId } : {})), { status: 'vendor_selected', source: 'buyer_app', createdAt: firestore_1.FieldValue.serverTimestamp(), updatedAt: firestore_1.FieldValue.serverTimestamp() }));
+    // Stamp the fee here rather than relying on the onCreate trigger, which does
+    // not exist on Netlify. On Firebase the trigger also fires; `stampLeadFees`
+    // is idempotent so whichever arrives second is a no-op.
+    //
+    // Awaited deliberately: the buyer's confirmation screen reads the lead back
+    // immediately, and a lead with no `leadFee` reads as $0 in the vendor's
+    // inbox until the next write.
+    await stampLeadFees(ref);
     functions.logger.info('[requestQuote] lead created', { uid, serviceId, leadId: ref.id });
     return { ok: true, leadId: ref.id, alreadyRequested: false };
 };
@@ -389,16 +400,42 @@ exports.requestQuote = functions.https.onCall(exports.requestQuoteImpl);
 // reject it), because a device that sets its own fee can bill itself $0.
 const LEAD_FEE_CENTS = 3000; // $30 per converted lead
 const INSPECTOR_SHARE_PCT = 0.8;
-exports.onLeadCreated = functions.firestore
-    .document('leads/{leadId}')
-    .onCreate(async (snap) => {
+/**
+ * Stamp the fee fields on a newly created lead.
+ *
+ * Extracted from the Firestore trigger because triggers are a Firebase-native
+ * mechanism with no Netlify equivalent — nothing there can subscribe to a
+ * database write. `requestQuote` calls this directly after creating the lead,
+ * so the behaviour is identical on both hosts.
+ *
+ * Idempotent on purpose. On Firebase BOTH paths run: the explicit call from
+ * `requestQuote` and the trigger below, which still fires. Without the guard
+ * that is two writes per lead with the same values — harmless but wasteful,
+ * and it would double the `updatedAt` churn on a document the vendor dashboard
+ * watches.
+ */
+async function stampLeadFees(ref, existing) {
+    if (existing && existing.leadFee !== undefined)
+        return;
     const fee = LEAD_FEE_CENTS;
-    await snap.ref.update({
+    await ref.update({
         leadFee: fee,
         inspectorEarning: Math.round(fee * INSPECTOR_SHARE_PCT),
         updatedAt: firestore_1.FieldValue.serverTimestamp(),
     });
-    functions.logger.info('[onLeadCreated] fees stamped', { leadId: snap.id, fee });
+    functions.logger.info('[stampLeadFees] fees stamped', { leadId: ref.id, fee });
+}
+/**
+ * Firebase target. Retained as a safety net rather than as the primary path:
+ * if a lead is ever created by something other than `requestQuote` — a
+ * migration script, a console edit — it still gets its fee on Firebase.
+ * Netlify has no such net, which is one reason the rules forbid client writes
+ * to `leads` outright.
+ */
+exports.onLeadCreated = functions.firestore
+    .document('leads/{leadId}')
+    .onCreate(async (snap) => {
+    await stampLeadFees(snap.ref, snap.data());
 });
 // ─── Create or get Stripe customer ────────────────────────────────────────────
 async function getOrCreateStripeCustomer(uid, email, name) {
@@ -629,21 +666,27 @@ function initialsOf(name) {
         .toUpperCase()
         .slice(0, 2);
 }
-exports.syncPublicProfile = functions.firestore
-    .document('users/{uid}')
-    .onWrite(async (change, context) => {
-    var _a, _b, _c, _d, _e, _f, _g;
-    const { uid } = context.params;
+/**
+ * Write (or remove) the public projection for one user.
+ *
+ * Extracted from the Firestore trigger for the same reason as `stampLeadFees`:
+ * Netlify cannot subscribe to database writes, so every path that changes a
+ * projected field has to say so explicitly.
+ *
+ * Takes the document data rather than reading it, so the trigger can pass what
+ * it already has. `syncPublicProfileFor` below is the convenience wrapper for
+ * callers that have only a uid.
+ */
+async function writePublicProfile(uid, after) {
+    var _a, _b, _c, _d, _e;
     const ref = db.collection('publicProfiles').doc(uid);
-    const after = change.after.exists ? change.after.data() : null;
     // Deleted, or not a role anyone else needs to look up — drop the projection.
     if (!after || !PUBLIC_ROLES.includes(after.role)) {
-        if (change.before.exists)
-            await ref.delete().catch(() => undefined);
+        await ref.delete().catch(() => undefined);
         return;
     }
     const name = (_a = after.name) !== null && _a !== void 0 ? _a : '';
-    const projection = {
+    await ref.set({
         uid,
         role: after.role,
         name,
@@ -654,19 +697,67 @@ exports.syncPublicProfile = functions.firestore
         // safe projection rather than requiring a read of the users document.
         welcomeVideoUrl: (_e = after.welcomeVideoUrl) !== null && _e !== void 0 ? _e : '',
         updatedAt: firestore_1.FieldValue.serverTimestamp(),
-    };
-    const prev = change.before.exists ? change.before.data() : {};
-    const unchanged = prev.name === after.name &&
-        prev.phone === after.phone &&
-        ((_f = prev.brokerage) !== null && _f !== void 0 ? _f : prev.company) === ((_g = after.brokerage) !== null && _g !== void 0 ? _g : after.company) &&
-        prev.welcomeVideoUrl === after.welcomeVideoUrl &&
-        prev.role === after.role;
-    // onWrite fires for every user update, including subscription changes that
-    // touch nothing public. Skipping those avoids a pointless write per edit.
-    if (unchanged && change.before.exists)
-        return;
-    await ref.set(projection, { merge: true });
+    }, { merge: true });
+}
+/** Re-read a user and refresh their projection. For callers holding only a uid. */
+async function syncPublicProfileFor(uid) {
+    const snap = await db.collection('users').doc(uid).get();
+    await writePublicProfile(uid, snap.exists ? snap.data() : null);
+}
+/**
+ * Firebase target.
+ *
+ * Keeps its own change detection, which the explicit callers cannot have:
+ * `onWrite` fires for every user update including subscription and billing
+ * changes that touch nothing public, and without this guard that is a wasted
+ * projection write on each one.
+ *
+ * Note the comparison must name every projected field. A field added to the
+ * projection but not to this list is written once and then never updated
+ * again — the realtor changes it, nothing public changes, and nobody sees an
+ * error. That already happened once with `welcomeVideoUrl`.
+ */
+exports.syncPublicProfile = functions.firestore
+    .document('users/{uid}')
+    .onWrite(async (change, context) => {
+    var _a, _b;
+    const { uid } = context.params;
+    const after = change.after.exists ? change.after.data() : null;
+    if (after && change.before.exists) {
+        const prev = change.before.data();
+        const unchanged = prev.name === after.name &&
+            prev.phone === after.phone &&
+            ((_a = prev.brokerage) !== null && _a !== void 0 ? _a : prev.company) === ((_b = after.brokerage) !== null && _b !== void 0 ? _b : after.company) &&
+            prev.welcomeVideoUrl === after.welcomeVideoUrl &&
+            prev.role === after.role;
+        if (unchanged)
+            return;
+    }
+    await writePublicProfile(uid, after);
 });
+/**
+ * Refresh the caller's own public projection.
+ *
+ * The gap this closes: on Firebase the trigger above catches every write to a
+ * user document, including the ones the APP makes directly — `signUpPro`
+ * creating the account and `updateProfile` changing a name or phone number.
+ * Netlify has no trigger, and those writes never touch a server, so there is
+ * no hook to hang a sync on. Without this a realtor could change their name
+ * and buyers would keep seeing the old one, indefinitely, with no error.
+ *
+ * Scoped to the caller's own uid and takes no parameters — it cannot be used
+ * to touch anyone else's projection, and it needs no admin check because
+ * refreshing your own projection from your own user document grants nothing.
+ */
+const syncMyPublicProfileImpl = async (_data, context) => {
+    if (!context.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'Must be signed in.');
+    }
+    await syncPublicProfileFor(context.auth.uid);
+    return { ok: true };
+};
+exports.syncMyPublicProfileImpl = syncMyPublicProfileImpl;
+exports.syncMyPublicProfile = functions.https.onCall(exports.syncMyPublicProfileImpl);
 /** Assert the caller is an approved admin, and return who they are. */
 async function assertAdmin(context) {
     var _a;
@@ -828,6 +919,9 @@ const setUserRoleImpl = async (data, context) => {
     const idField = roleIdField(role);
     const needsId = idField !== null && !target[idField];
     await db.collection('users').doc(uid).update(Object.assign(Object.assign(Object.assign({ role }, (role === 'admin' ? { approved: true, suspended: false } : {})), (needsId ? { [idField]: mintRoleId(role === 'vendor' ? 'VN' : 'RA') } : {})), { updatedAt: firestore_1.FieldValue.serverTimestamp() }));
+    // `role` is projected, so the public record is wrong until this runs — and
+    // on Netlify nothing else will ever run it.
+    await syncPublicProfileFor(uid);
     await audit({
         action: 'user.role_changed',
         actor,
@@ -966,6 +1060,9 @@ const approveUserImpl = async (data, context) => {
                     ? { status: 'claimed', checkedAgainst: 'format + RSC registry', at: firestore_1.FieldValue.serverTimestamp() }
                     : { status: 'absent', checkedAgainst: 'none', at: firestore_1.FieldValue.serverTimestamp() }, updatedAt: firestore_1.FieldValue.serverTimestamp() }));
         });
+        // Explicit, because Netlify has no onWrite trigger. On Firebase the
+        // trigger also fires; the projection write is idempotent.
+        await syncPublicProfileFor(uid);
         await audit({
             action: 'approve_user', actor, targetUid: uid, targetName: user.name,
             detail: nrdsId
