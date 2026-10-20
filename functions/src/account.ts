@@ -3,6 +3,7 @@ import * as admin from 'firebase-admin';
 import Stripe from 'stripe';
 import { FieldValue } from 'firebase-admin/firestore';
 import type { Firestore } from 'firebase-admin/firestore';
+import type { CallableImpl } from './netlifyAdapter';
 
 // Read per call. A Secret Manager value only reaches containers whose function
 // declared it, so a module-level capture freezes '' everywhere else — see the
@@ -132,9 +133,7 @@ const EXPORT_LIMIT = 1000;
  * The last remaining admin cannot delete themselves: a platform with no operator
  * can never approve another account, which would strand every future signup.
  */
-export const requestAccountDeletion = functions
-  .runWith({ secrets: ['STRIPE_SECRET_KEY'] })
-  .https.onCall(async (data, context) => {
+export const requestAccountDeletionImpl: CallableImpl = async (data, context) => {
   if (!context.auth) {
     throw new functions.https.HttpsError('unauthenticated', 'Must be signed in.');
   }
@@ -310,7 +309,11 @@ export const requestAccountDeletion = functions
 
   functions.logger.info('[requestAccountDeletion] completed', { uid, role, anonymisedLeads });
   return { ok: true, anonymisedLeads };
-});
+};
+
+/** Firebase target. Netlify runs requestAccountDeletionImpl through netlifyAdapter. */
+export const requestAccountDeletion = functions
+  .runWith({ secrets: ['STRIPE_SECRET_KEY'] }).https.onCall(requestAccountDeletionImpl);
 
 /**
  * Return everything RSC holds about the caller.
@@ -319,7 +322,7 @@ export const requestAccountDeletion = functions
  * data is small and already scoped by uid. Each collection is capped and the
  * response says so, rather than silently truncating.
  */
-export const exportMyData = functions.https.onCall(async (_data, context) => {
+export const exportMyDataImpl: CallableImpl = async (_data, context) => {
   if (!context.auth) {
     throw new functions.https.HttpsError('unauthenticated', 'Must be signed in.');
   }
@@ -401,4 +404,7 @@ export const exportMyData = functions.https.onCall(async (_data, context) => {
       'professional who referred you, and are retained in anonymised form if ' +
       'you delete your account.',
   };
-});
+};
+
+/** Firebase target. Netlify runs exportMyDataImpl through netlifyAdapter. */
+export const exportMyData = functions.https.onCall(exportMyDataImpl);

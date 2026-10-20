@@ -36,7 +36,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.cancelSubscription = exports.stripeWebhook = exports.createCheckoutSession = exports.PLANS = exports.isStripeConfigured = exports.STRIPE_SECRETS = void 0;
+exports.cancelSubscription = exports.cancelSubscriptionImpl = exports.stripeWebhook = exports.createCheckoutSession = exports.createCheckoutSessionImpl = exports.PLANS = exports.isStripeConfigured = exports.STRIPE_SECRETS = void 0;
 const functions = __importStar(require("firebase-functions"));
 const admin = __importStar(require("firebase-admin"));
 // Imported from the subpath rather than reached through `admin.firestore.*`:
@@ -278,7 +278,7 @@ async function getOrCreateStripeCustomer(uid, user) {
  * The plan is validated against the caller's own role here rather than trusted
  * from the client, so a vendor cannot check out on a $19.99 realtor plan.
  */
-exports.createCheckoutSession = functions.runWith({ secrets: [...exports.STRIPE_SECRETS] }).https.onCall(async (data, context) => {
+const createCheckoutSessionImpl = async (data, context) => {
     assertStripeConfigured();
     if (!context.auth) {
         throw new functions.https.HttpsError('unauthenticated', 'Must be signed in.');
@@ -351,7 +351,10 @@ exports.createCheckoutSession = functions.runWith({ secrets: [...exports.STRIPE_
         // Provider messages can name internal price ids and account detail.
         throw new functions.https.HttpsError('internal', 'Could not start checkout.');
     }
-});
+};
+exports.createCheckoutSessionImpl = createCheckoutSessionImpl;
+/** Firebase target. Netlify runs createCheckoutSessionImpl through netlifyAdapter. */
+exports.createCheckoutSession = functions.runWith({ secrets: [...exports.STRIPE_SECRETS] }).https.onCall(exports.createCheckoutSessionImpl);
 /**
  * Find the RSC account behind a Stripe subscription.
  *
@@ -736,7 +739,7 @@ exports.stripeWebhook = functions.runWith({ secrets: [...exports.STRIPE_SECRETS]
  * `customer.subscription.deleted` when the period actually ends, and the webhook
  * is the only writer of subscription state.
  */
-exports.cancelSubscription = functions.runWith({ secrets: [...exports.STRIPE_SECRETS] }).https.onCall(async (_data, context) => {
+const cancelSubscriptionImpl = async (_data, context) => {
     var _a;
     assertStripeConfigured();
     if (!context.auth) {
@@ -775,5 +778,8 @@ exports.cancelSubscription = functions.runWith({ secrets: [...exports.STRIPE_SEC
     });
     functions.logger.info('[cancelSubscription] scheduled', { uid, subscriptionId });
     return { ok: true, endsAt: endsAt ? endsAt.toISOString() : null };
-});
+};
+exports.cancelSubscriptionImpl = cancelSubscriptionImpl;
+/** Firebase target. Netlify runs cancelSubscriptionImpl through netlifyAdapter. */
+exports.cancelSubscription = functions.runWith({ secrets: [...exports.STRIPE_SECRETS] }).https.onCall(exports.cancelSubscriptionImpl);
 //# sourceMappingURL=stripe.js.map

@@ -36,7 +36,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.exportMyData = exports.requestAccountDeletion = exports.cancelSubscription = exports.stripeWebhook = exports.createCheckoutSession = exports.reassignTerritory = exports.resolveFraudFlag = exports.setUserSuspended = exports.rejectUser = exports.approveUser = exports.setUserRole = exports.claimFirstAdmin = exports.syncPublicProfile = exports.redeemInvite = exports.validateInvite = exports.createInvite = exports.onLeadCreated = exports.requestQuote = exports.verifyProperty = exports.sendSMS = exports.verifyOTP = exports.sendOTP = exports.SECRETS = void 0;
+exports.exportMyData = exports.requestAccountDeletion = exports.cancelSubscription = exports.stripeWebhook = exports.createCheckoutSession = exports.reassignTerritory = exports.reassignTerritoryImpl = exports.resolveFraudFlag = exports.resolveFraudFlagImpl = exports.setUserSuspended = exports.setUserSuspendedImpl = exports.rejectUser = exports.rejectUserImpl = exports.approveUser = exports.approveUserImpl = exports.setUserRole = exports.setUserRoleImpl = exports.claimFirstAdmin = exports.claimFirstAdminImpl = exports.syncPublicProfile = exports.redeemInvite = exports.redeemInviteImpl = exports.validateInvite = exports.validateInviteImpl = exports.createInvite = exports.createInviteImpl = exports.onLeadCreated = exports.requestQuote = exports.requestQuoteImpl = exports.verifyProperty = exports.verifyPropertyImpl = exports.sendSMS = exports.sendSMSImpl = exports.verifyOTP = exports.verifyOTPImpl = exports.sendOTP = exports.sendOTPImpl = exports.SECRETS = void 0;
 const functions = __importStar(require("firebase-functions"));
 const admin = __importStar(require("firebase-admin"));
 // Imported from the subpath rather than reached through `admin.firestore.*`:
@@ -47,7 +47,11 @@ const firestore_1 = require("firebase-admin/firestore");
 const crypto_1 = require("crypto");
 const twilio_1 = __importDefault(require("twilio"));
 const stripe_1 = __importDefault(require("stripe"));
-admin.initializeApp();
+// Initialised in adminApp.ts, not here: Netlify has no default credentials,
+// so the app needs an explicit service-account credential there and the
+// ambient one everywhere else. Importing for the side effect, before any
+// `admin.*` call in this module.
+require("./adminApp");
 const db = admin.firestore();
 // ─── Secrets ──────────────────────────────────────────────────────────────────
 //
@@ -137,10 +141,10 @@ async function enforceRateLimit(key, limit, windowSeconds) {
 // Intentionally callable while unauthenticated: phone verification happens
 // during signup, before an account exists. Protected by per-number and
 // per-caller rate limits instead of an auth check.
-exports.sendOTP = functions.runWith({ secrets: [...exports.SECRETS.twilio] }).https.onCall(async (data, context) => {
-    var _a, _b, _c;
+const sendOTPImpl = async (data, context) => {
+    var _a, _b, _c, _d;
     const phoneNumber = assertValidPhone(data === null || data === void 0 ? void 0 : data.phoneNumber);
-    const caller = (_c = (_b = (_a = context.auth) === null || _a === void 0 ? void 0 : _a.uid) !== null && _b !== void 0 ? _b : context.rawRequest.ip) !== null && _c !== void 0 ? _c : 'unknown';
+    const caller = (_d = (_b = (_a = context.auth) === null || _a === void 0 ? void 0 : _a.uid) !== null && _b !== void 0 ? _b : (_c = context.rawRequest) === null || _c === void 0 ? void 0 : _c.ip) !== null && _d !== void 0 ? _d : 'unknown';
     await enforceRateLimit(`otp_send_num_${phoneNumber}`, 5, 60 * 60);
     await enforceRateLimit(`otp_send_ip_${caller}`, 15, 60 * 60);
     try {
@@ -154,11 +158,14 @@ exports.sendOTP = functions.runWith({ secrets: [...exports.SECRETS.twilio] }).ht
         // Don't echo the provider message back to the client — it can leak account detail.
         throw new functions.https.HttpsError('internal', 'Could not send verification code.');
     }
-});
+};
+exports.sendOTPImpl = sendOTPImpl;
+/** Firebase target. Netlify runs sendOTPImpl through netlifyAdapter. */
+exports.sendOTP = functions.runWith({ secrets: [...exports.SECRETS.twilio] }).https.onCall(exports.sendOTPImpl);
 // ─── Verify OTP ───────────────────────────────────────────────────────────────
 // Rate-limited per number so a 6-digit code cannot be brute-forced (10^6 space,
 // but 10 tries/hour makes that hopeless).
-exports.verifyOTP = functions.runWith({ secrets: [...exports.SECRETS.twilio] }).https.onCall(async (data) => {
+const verifyOTPImpl = async (data) => {
     const phoneNumber = assertValidPhone(data === null || data === void 0 ? void 0 : data.phoneNumber);
     const code = typeof (data === null || data === void 0 ? void 0 : data.code) === 'string' ? data.code : '';
     if (!/^\d{4,10}$/.test(code)) {
@@ -176,12 +183,15 @@ exports.verifyOTP = functions.runWith({ secrets: [...exports.SECRETS.twilio] }).
         // A rejected code is an expected outcome, not a server fault.
         return { valid: false, reason: 'invalid_or_expired' };
     }
-});
+};
+exports.verifyOTPImpl = verifyOTPImpl;
+/** Firebase target. Netlify runs verifyOTPImpl through netlifyAdapter. */
+exports.verifyOTP = functions.runWith({ secrets: [...exports.SECRETS.twilio] }).https.onCall(exports.verifyOTPImpl);
 // ─── Send plain SMS ───────────────────────────────────────────────────────────
 // Requires auth: this one is only ever used by a signed-in realtor contacting
 // their own buyer. Previously it had no guard, so anyone who knew the project ID
 // could send arbitrary texts to arbitrary numbers on our Twilio bill.
-exports.sendSMS = functions.runWith({ secrets: [...exports.SECRETS.twilio] }).https.onCall(async (data, context) => {
+const sendSMSImpl = async (data, context) => {
     if (!context.auth) {
         throw new functions.https.HttpsError('unauthenticated', 'Must be signed in.');
     }
@@ -214,10 +224,13 @@ exports.sendSMS = functions.runWith({ secrets: [...exports.SECRETS.twilio] }).ht
         functions.logger.error('[sendSMS] Twilio error', { code: e.code, message: e.message });
         throw new functions.https.HttpsError('internal', 'Could not send message.');
     }
-});
+};
+exports.sendSMSImpl = sendSMSImpl;
+/** Firebase target. Netlify runs sendSMSImpl through netlifyAdapter. */
+exports.sendSMS = functions.runWith({ secrets: [...exports.SECRETS.twilio] }).https.onCall(exports.sendSMSImpl);
 // ─── Property verification (ATTOM) ────────────────────────────────────────────
 // Moved server-side so the billable ATTOM key stops shipping in the app bundle.
-exports.verifyProperty = functions.runWith({ secrets: [...exports.SECRETS.attom] }).https.onCall(async (data, context) => {
+const verifyPropertyImpl = async (data, context) => {
     var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s, _t, _u, _v, _w, _x, _y, _z, _0;
     if (!context.auth) {
         throw new functions.https.HttpsError('unauthenticated', 'Must be signed in.');
@@ -260,7 +273,10 @@ exports.verifyProperty = functions.runWith({ secrets: [...exports.SECRETS.attom]
         functions.logger.error('[verifyProperty] ATTOM error', { message: e.message });
         return null;
     }
-});
+};
+exports.verifyPropertyImpl = verifyPropertyImpl;
+/** Firebase target. Netlify runs verifyPropertyImpl through netlifyAdapter. */
+exports.verifyProperty = functions.runWith({ secrets: [...exports.SECRETS.attom] }).https.onCall(exports.verifyPropertyImpl);
 /**
  * A buyer asks a vendor for a quote. This is the product's core action.
  *
@@ -276,7 +292,7 @@ exports.verifyProperty = functions.runWith({ secrets: [...exports.SECRETS.attom]
  * buyer "Your info has been sent" and "$50 Discount Confirmed", and no lead was
  * ever written — so vendor inboxes stayed empty and the $30/lead fee never fired.
  */
-exports.requestQuote = functions.https.onCall(async (data, context) => {
+const requestQuoteImpl = async (data, context) => {
     var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k;
     if (!context.auth) {
         throw new functions.https.HttpsError('unauthenticated', 'Must be signed in.');
@@ -364,7 +380,10 @@ exports.requestQuote = functions.https.onCall(async (data, context) => {
     const ref = await db.collection('leads').add(Object.assign(Object.assign(Object.assign({ buyerUid: uid, buyerName, buyerPhone: (_d = (_c = profile.phone) !== null && _c !== void 0 ? _c : buyer.phone) !== null && _d !== void 0 ? _d : '', buyerEmail: (_f = (_e = profile.email) !== null && _e !== void 0 ? _e : buyer.email) !== null && _f !== void 0 ? _f : '', propertyAddress: (_g = profile.address) !== null && _g !== void 0 ? _g : '', walkThrough: (_h = profile.walkThrough) !== null && _h !== void 0 ? _h : '', closingDate: (_j = profile.closingDate) !== null && _j !== void 0 ? _j : '', vendorId: serviceId, vendorUid: (_k = vendor.uid) !== null && _k !== void 0 ? _k : '' }, (referrerUid ? { referrerUid } : {})), (referrerRealtorId ? { realtorId: referrerRealtorId } : {})), { status: 'vendor_selected', source: 'buyer_app', createdAt: firestore_1.FieldValue.serverTimestamp(), updatedAt: firestore_1.FieldValue.serverTimestamp() }));
     functions.logger.info('[requestQuote] lead created', { uid, serviceId, leadId: ref.id });
     return { ok: true, leadId: ref.id, alreadyRequested: false };
-});
+};
+exports.requestQuoteImpl = requestQuoteImpl;
+/** Firebase target. Netlify runs requestQuoteImpl through netlifyAdapter. */
+exports.requestQuote = functions.https.onCall(exports.requestQuoteImpl);
 // ─── Stamp lead fees server-side ──────────────────────────────────────────────
 // The client no longer writes leadFee/inspectorEarning (and the Firestore rules
 // reject it), because a device that sets its own fee can bill itself $0.
@@ -430,7 +449,7 @@ function generateInviteCode() {
     }
     return `RSC-${body}`;
 }
-exports.createInvite = functions.https.onCall(async (data, context) => {
+const createInviteImpl = async (data, context) => {
     var _a, _b, _c, _d;
     if (!context.auth) {
         throw new functions.https.HttpsError('unauthenticated', 'Must be signed in.');
@@ -469,9 +488,12 @@ exports.createInvite = functions.https.onCall(async (data, context) => {
         }
     }
     throw new functions.https.HttpsError('internal', 'Could not allocate an invite code.');
-});
+};
+exports.createInviteImpl = createInviteImpl;
+/** Firebase target. Netlify runs createInviteImpl through netlifyAdapter. */
+exports.createInvite = functions.https.onCall(exports.createInviteImpl);
 /** Look up an invite without consuming it, so the UI can fail fast. */
-exports.validateInvite = functions.https.onCall(async (data) => {
+const validateInviteImpl = async (data) => {
     var _a, _b, _c, _d, _e;
     const code = typeof (data === null || data === void 0 ? void 0 : data.code) === 'string' ? data.code.trim().toUpperCase() : '';
     if (!code) {
@@ -496,7 +518,10 @@ exports.validateInvite = functions.https.onCall(async (data) => {
         invitedByRole: (_d = invite.createdByRole) !== null && _d !== void 0 ? _d : '',
         brokerage: (_e = invite.brokerage) !== null && _e !== void 0 ? _e : '',
     };
-});
+};
+exports.validateInviteImpl = validateInviteImpl;
+/** Firebase target. Netlify runs validateInviteImpl through netlifyAdapter. */
+exports.validateInvite = functions.https.onCall(exports.validateInviteImpl);
 /**
  * Consume an invite and create the buyer's profile.
  *
@@ -504,7 +529,7 @@ exports.validateInvite = functions.https.onCall(async (data) => {
  * user first, then calls this to claim the code. The transaction is what
  * guarantees a code onboards exactly one buyer.
  */
-exports.redeemInvite = functions.https.onCall(async (data, context) => {
+const redeemInviteImpl = async (data, context) => {
     if (!context.auth) {
         throw new functions.https.HttpsError('unauthenticated', 'Must be signed in.');
     }
@@ -580,7 +605,10 @@ exports.redeemInvite = functions.https.onCall(async (data, context) => {
     functions.logger.info('[redeemInvite] redeemed', { uid, code });
     // createdAt is a server sentinel in the transaction; null it for the wire.
     return { user: Object.assign(Object.assign({}, user), { createdAt: null }) };
-});
+};
+exports.redeemInviteImpl = redeemInviteImpl;
+/** Firebase target. Netlify runs redeemInviteImpl through netlifyAdapter. */
+exports.redeemInvite = functions.https.onCall(exports.redeemInviteImpl);
 // ─────────────────────────────────────────────────────────────────────────────
 // Public profile projection
 //
@@ -701,7 +729,14 @@ async function audit(entry) {
  *   firebase functions:config:set admin.bootstrap_token="$(openssl rand -hex 24)"
  *   firebase functions:config:unset admin.bootstrap_token
  */
-exports.claimFirstAdmin = functions.runWith({ secrets: [...exports.SECRETS.admin] }).https.onCall(async (data, context) => {
+/**
+ * Split from its wrapper so the same code can run on Firebase and on Netlify.
+ *
+ * The implementation is a plain `(data, context)` function with no knowledge
+ * of its host. `functions.https.onCall` wraps it below for Firebase;
+ * `netlifyAdapter` wraps it for HTTP. Neither changes a line of the logic.
+ */
+const claimFirstAdminImpl = async (data, context) => {
     var _a, _b, _c;
     if (!context.auth) {
         throw new functions.https.HttpsError('unauthenticated', 'Create an account and sign in first.');
@@ -747,14 +782,19 @@ exports.claimFirstAdmin = functions.runWith({ secrets: [...exports.SECRETS.admin
     });
     functions.logger.info('[claimFirstAdmin] promoted', { uid: context.auth.uid });
     return { ok: true };
-});
+};
+exports.claimFirstAdminImpl = claimFirstAdminImpl;
+/** Firebase target. The Netlify target wraps the same impl in netlify/api.ts. */
+exports.claimFirstAdmin = functions
+    .runWith({ secrets: [...exports.SECRETS.admin] })
+    .https.onCall(exports.claimFirstAdminImpl);
 /**
  * Grant or revoke admin on another account.
  *
  * Kept separate from `claimFirstAdmin`: once one admin exists, adding more is a
  * normal audited admin action rather than a bootstrap.
  */
-exports.setUserRole = functions.https.onCall(async (data, context) => {
+const setUserRoleImpl = async (data, context) => {
     var _a, _b;
     const actor = await assertAdmin(context);
     const uid = typeof (data === null || data === void 0 ? void 0 : data.uid) === 'string' ? data.uid : '';
@@ -796,7 +836,10 @@ exports.setUserRole = functions.https.onCall(async (data, context) => {
         detail: `${(_b = target.role) !== null && _b !== void 0 ? _b : 'unknown'} -> ${role}`,
     });
     return { ok: true };
-});
+};
+exports.setUserRoleImpl = setUserRoleImpl;
+/** Firebase target. Netlify runs setUserRoleImpl through netlifyAdapter. */
+exports.setUserRole = functions.https.onCall(exports.setUserRoleImpl);
 /**
  * Mint a role id server-side.
  *
@@ -839,7 +882,7 @@ function territoryKey(serviceId, metro) {
  * anyway — Page 1 Standard and Page 2 Local do not include a lock, so they are
  * allowed to share a metro.
  */
-exports.approveUser = functions.https.onCall(async (data, context) => {
+const approveUserImpl = async (data, context) => {
     var _a, _b, _c;
     const actor = await assertAdmin(context);
     const uid = typeof (data === null || data === void 0 ? void 0 : data.uid) === 'string' ? data.uid : '';
@@ -999,9 +1042,12 @@ exports.approveUser = functions.https.onCall(async (data, context) => {
             : `Approved on ${tier} (shared) for ${serviceId} in ${metro}`,
     });
     return { ok: true, territory: wantsExclusive ? key : null };
-});
+};
+exports.approveUserImpl = approveUserImpl;
+/** Firebase target. Netlify runs approveUserImpl through netlifyAdapter. */
+exports.approveUser = functions.https.onCall(exports.approveUserImpl);
 /** Decline an application, with a reason the applicant can be told. */
-exports.rejectUser = functions.https.onCall(async (data, context) => {
+const rejectUserImpl = async (data, context) => {
     const actor = await assertAdmin(context);
     const uid = typeof (data === null || data === void 0 ? void 0 : data.uid) === 'string' ? data.uid : '';
     const reason = typeof (data === null || data === void 0 ? void 0 : data.reason) === 'string' ? data.reason.trim().slice(0, 300) : '';
@@ -1026,14 +1072,17 @@ exports.rejectUser = functions.https.onCall(async (data, context) => {
         detail: reason || 'No reason given',
     });
     return { ok: true };
-});
+};
+exports.rejectUserImpl = rejectUserImpl;
+/** Firebase target. Netlify runs rejectUserImpl through netlifyAdapter. */
+exports.rejectUser = functions.https.onCall(exports.rejectUserImpl);
 /**
  * Suspend or reinstate an account.
  *
  * A suspended vendor also releases its territory, so a metro is not left locked
  * by an account that can no longer serve it.
  */
-exports.setUserSuspended = functions.https.onCall(async (data, context) => {
+const setUserSuspendedImpl = async (data, context) => {
     const actor = await assertAdmin(context);
     const uid = typeof (data === null || data === void 0 ? void 0 : data.uid) === 'string' ? data.uid : '';
     const suspended = (data === null || data === void 0 ? void 0 : data.suspended) === true;
@@ -1109,9 +1158,12 @@ exports.setUserSuspended = functions.https.onCall(async (data, context) => {
         detail: [reason, territoryNote].filter(Boolean).join(' · ') || undefined,
     });
     return { ok: true, territoryRestored, territoryTakenBy };
-});
+};
+exports.setUserSuspendedImpl = setUserSuspendedImpl;
+/** Firebase target. Netlify runs setUserSuspendedImpl through netlifyAdapter. */
+exports.setUserSuspended = functions.https.onCall(exports.setUserSuspendedImpl);
 /** Mark a fraud flag handled. Routed through here so the log records who did it. */
-exports.resolveFraudFlag = functions.https.onCall(async (data, context) => {
+const resolveFraudFlagImpl = async (data, context) => {
     const actor = await assertAdmin(context);
     const id = typeof (data === null || data === void 0 ? void 0 : data.id) === 'string' ? data.id : '';
     const note = typeof (data === null || data === void 0 ? void 0 : data.note) === 'string' ? data.note.trim().slice(0, 300) : '';
@@ -1129,9 +1181,12 @@ exports.resolveFraudFlag = functions.https.onCall(async (data, context) => {
     });
     await audit({ action: 'resolve_fraud_flag', actor, detail: `${id}${note ? `: ${note}` : ''}` });
     return { ok: true };
-});
+};
+exports.resolveFraudFlagImpl = resolveFraudFlagImpl;
+/** Firebase target. Netlify runs resolveFraudFlagImpl through netlifyAdapter. */
+exports.resolveFraudFlag = functions.https.onCall(exports.resolveFraudFlagImpl);
 /** Hand a held territory to a different vendor, or free it. */
-exports.reassignTerritory = functions.https.onCall(async (data, context) => {
+const reassignTerritoryImpl = async (data, context) => {
     var _a, _b;
     const actor = await assertAdmin(context);
     const serviceId = typeof (data === null || data === void 0 ? void 0 : data.serviceId) === 'string' ? data.serviceId : '';
@@ -1165,7 +1220,10 @@ exports.reassignTerritory = functions.https.onCall(async (data, context) => {
         detail: `${serviceId} in ${metro}`,
     });
     return { ok: true };
-});
+};
+exports.reassignTerritoryImpl = reassignTerritoryImpl;
+/** Firebase target. Netlify runs reassignTerritoryImpl through netlifyAdapter. */
+exports.reassignTerritory = functions.https.onCall(exports.reassignTerritoryImpl);
 // ─────────────────────────────────────────────────────────────────────────────
 // Re-exported modules
 //

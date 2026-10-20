@@ -36,7 +36,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.exportMyData = exports.requestAccountDeletion = void 0;
+exports.exportMyData = exports.exportMyDataImpl = exports.requestAccountDeletion = exports.requestAccountDeletionImpl = void 0;
 const functions = __importStar(require("firebase-functions"));
 const admin = __importStar(require("firebase-admin"));
 const stripe_1 = __importDefault(require("stripe"));
@@ -156,9 +156,7 @@ const EXPORT_LIMIT = 1000;
  * The last remaining admin cannot delete themselves: a platform with no operator
  * can never approve another account, which would strand every future signup.
  */
-exports.requestAccountDeletion = functions
-    .runWith({ secrets: ['STRIPE_SECRET_KEY'] })
-    .https.onCall(async (data, context) => {
+const requestAccountDeletionImpl = async (data, context) => {
     var _a, _b, _c;
     if (!context.auth) {
         throw new functions.https.HttpsError('unauthenticated', 'Must be signed in.');
@@ -312,7 +310,11 @@ exports.requestAccountDeletion = functions
     }
     functions.logger.info('[requestAccountDeletion] completed', { uid, role, anonymisedLeads });
     return { ok: true, anonymisedLeads };
-});
+};
+exports.requestAccountDeletionImpl = requestAccountDeletionImpl;
+/** Firebase target. Netlify runs requestAccountDeletionImpl through netlifyAdapter. */
+exports.requestAccountDeletion = functions
+    .runWith({ secrets: ['STRIPE_SECRET_KEY'] }).https.onCall(exports.requestAccountDeletionImpl);
 /**
  * Return everything RSC holds about the caller.
  *
@@ -320,7 +322,7 @@ exports.requestAccountDeletion = functions
  * data is small and already scoped by uid. Each collection is capped and the
  * response says so, rather than silently truncating.
  */
-exports.exportMyData = functions.https.onCall(async (_data, context) => {
+const exportMyDataImpl = async (_data, context) => {
     if (!context.auth) {
         throw new functions.https.HttpsError('unauthenticated', 'Must be signed in.');
     }
@@ -390,5 +392,8 @@ exports.exportMyData = functions.https.onCall(async (_data, context) => {
             'professional who referred you, and are retained in anonymised form if ' +
             'you delete your account.',
     };
-});
+};
+exports.exportMyDataImpl = exportMyDataImpl;
+/** Firebase target. Netlify runs exportMyDataImpl through netlifyAdapter. */
+exports.exportMyData = functions.https.onCall(exports.exportMyDataImpl);
 //# sourceMappingURL=account.js.map

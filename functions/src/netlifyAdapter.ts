@@ -39,9 +39,22 @@
 import type { https } from 'firebase-functions';
 import admin from './adminApp';
 
-/** The shape every callable implementation is written against. */
+/**
+ * The shape every callable implementation is written against.
+ *
+ * A narrowed `functions.https.CallableContext` — just the parts the
+ * implementations actually touch, so both hosts can supply it. Firebase's own
+ * type carries far more, and all of it is still present at runtime on the
+ * Firebase target; this only describes the subset that has to exist on both.
+ *
+ * `rawRequest` is here because `sendOTP` rate-limits an unauthenticated caller
+ * by IP, and dropping it would silently remove the only abuse control on the
+ * endpoint that sends text messages. The adapter fills it from Netlify's
+ * client-IP header.
+ */
 export type CallableContext = {
   auth?: { uid: string; token: Record<string, unknown> };
+  rawRequest?: { ip?: string };
 };
 export type CallableImpl = (data: any, context: CallableContext) => Promise<any>;
 
@@ -116,7 +129,14 @@ export function createHandler(impls: Record<string, CallableImpl>) {
     // token. Every implementation already guards on that and throws
     // `unauthenticated`, so an invalid token behaves exactly as it does on
     // Firebase instead of being rejected here with a different message.
-    let context: CallableContext = {};
+    // Netlify sets the real client address here; `x-forwarded-for` is the
+    // fallback and may be a comma-separated chain, of which the first entry is
+    // the client.
+    const ip = req.headers.get('x-nf-client-connection-ip')
+      ?? (req.headers.get('x-forwarded-for') ?? '').split(',')[0].trim()
+      ?? undefined;
+
+    let context: CallableContext = { rawRequest: { ip: ip || undefined } };
     const header = req.headers.get('authorization') ?? '';
     const bearer = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
 

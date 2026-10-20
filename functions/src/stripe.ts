@@ -7,6 +7,7 @@ import * as admin from 'firebase-admin';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import type { Firestore } from 'firebase-admin/firestore';
 import Stripe from 'stripe';
+import type { CallableImpl } from './netlifyAdapter';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Subscription lifecycle
@@ -298,7 +299,7 @@ async function getOrCreateStripeCustomer(
  * The plan is validated against the caller's own role here rather than trusted
  * from the client, so a vendor cannot check out on a $19.99 realtor plan.
  */
-export const createCheckoutSession = functions.runWith({ secrets: [...STRIPE_SECRETS] }).https.onCall(async (data, context) => {
+export const createCheckoutSessionImpl: CallableImpl = async (data, context) => {
   assertStripeConfigured();
 
   if (!context.auth) {
@@ -387,7 +388,10 @@ export const createCheckoutSession = functions.runWith({ secrets: [...STRIPE_SEC
     // Provider messages can name internal price ids and account detail.
     throw new functions.https.HttpsError('internal', 'Could not start checkout.');
   }
-});
+};
+
+/** Firebase target. Netlify runs createCheckoutSessionImpl through netlifyAdapter. */
+export const createCheckoutSession = functions.runWith({ secrets: [...STRIPE_SECRETS] }).https.onCall(createCheckoutSessionImpl);
 
 // ─── Webhook ──────────────────────────────────────────────────────────────────
 
@@ -833,7 +837,7 @@ export const stripeWebhook = functions.runWith({ secrets: [...STRIPE_SECRETS] })
  * `customer.subscription.deleted` when the period actually ends, and the webhook
  * is the only writer of subscription state.
  */
-export const cancelSubscription = functions.runWith({ secrets: [...STRIPE_SECRETS] }).https.onCall(async (_data, context) => {
+export const cancelSubscriptionImpl: CallableImpl = async (_data, context) => {
   assertStripeConfigured();
 
   if (!context.auth) {
@@ -886,4 +890,7 @@ export const cancelSubscription = functions.runWith({ secrets: [...STRIPE_SECRET
   functions.logger.info('[cancelSubscription] scheduled', { uid, subscriptionId });
 
   return { ok: true, endsAt: endsAt ? endsAt.toISOString() : null };
-});
+};
+
+/** Firebase target. Netlify runs cancelSubscriptionImpl through netlifyAdapter. */
+export const cancelSubscription = functions.runWith({ secrets: [...STRIPE_SECRETS] }).https.onCall(cancelSubscriptionImpl);
