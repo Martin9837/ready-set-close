@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { View, Text, StyleSheet, Animated, TouchableOpacity, Easing } from 'react-native';
+import {
+  View, Text, StyleSheet, Animated, TouchableOpacity, Easing, Image,
+} from 'react-native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { Colors, Gradients, Radius } from '../../theme/colors';
 import { Gradient, GoldButton } from '../../components/rsc';
@@ -31,7 +33,7 @@ export default function SplashScreen({ navigation }: Props) {
         onPress={ready ? goNext : undefined}
       >
         <Animated.View style={[styles.center, { opacity: fade, transform: [{ translateY: rise }] }]}>
-          <Text style={styles.logo}>🏠</Text>
+          <Image source={require('../../../assets/brand-key.png')} style={styles.logo} resizeMode="contain" />
           <Text style={styles.title}>Ready Set Close</Text>
           <Text style={styles.byline}>by RSC Technologies</Text>
 
@@ -58,7 +60,11 @@ const styles = StyleSheet.create({
   tapArea:  { flex: 1, width: '100%', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 40 },
   center:   { alignItems: 'center', width: '100%' },
 
-  logo:   { fontSize: 60, marginBottom: 18 },
+  // The brand mark, not an emoji. It was 🏠 — a stand-in from before there
+  // was any artwork, and the client flagged it. Height-led with width auto
+  // so the key keeps its 0.62 aspect, and a bundled asset rather than a
+  // glyph so it cannot render as tofu where the emoji font is absent.
+  logo:   { width: 64, height: 103, marginBottom: 18 },
   title:  { fontSize: 32, fontWeight: '800', color: Colors.white, letterSpacing: -0.5 },
   byline: { fontSize: 13, color: 'rgba(255,255,255,0.55)', marginTop: 6 },
 

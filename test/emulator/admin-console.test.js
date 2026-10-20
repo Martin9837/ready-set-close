@@ -244,6 +244,40 @@ async function resetFixtures() {
     expect(t && t.vendorUid === 'seed-pend-clear', 'territory not claimed');
   });
 
+  await check('a newly approved vendor publishes a card that can render itself', async () => {
+    // The case the seed hides. Seeded vendors are written straight to
+    // `vendors/{categoryId}` with a hand-authored name and icon, so the
+    // catalogue always looked right in testing. A REAL vendor gets a random
+    // hex vendorId from approveUser and nothing else — so `toService`
+    // defaulted the name to '' and the icon to a generic house, and every
+    // genuinely approved vendor rendered as an unnamed house. The client
+    // spotted it before a single vendor had been approved.
+    const u = (await db.collection('users').doc('seed-pend-clear').get()).data();
+    expect(u.vendorId, 'no vendorId was minted');
+    expect(!/^(cleaning|security|solar)$/.test(u.vendorId),
+      'vendorId should be a minted id, not a category slug — otherwise this test proves nothing');
+
+    const listing = (await db.collection('vendors').doc(u.vendorId).get()).data();
+    expect(listing, 'no catalogue listing was published');
+    expect(listing.serviceId === 'cleaning',
+      `listing must carry its category so the card can pick an icon, got ${listing.serviceId}`);
+    expect(typeof listing.name === 'string' && listing.name.length > 0,
+      'listing must carry a name, or the card renders blank');
+  });
+
+  await check('the catalogue mapper falls back to the category, not a house', async () => {
+    // The client half. `src/data/repos/index.ts` imports the app's Firebase
+    // config, so it cannot be required from this package — asserted on source,
+    // the same way the web-console suite checks its own mapper.
+    const src = require('fs').readFileSync(
+      require('path').join(__dirname, '..', '..', 'src', 'data', 'repos', 'index.ts'), 'utf8',
+    );
+    const fn = src.match(/function toService[\s\S]*?\n}/)[0];
+    expect(/serviceCategory\(/.test(fn), 'toService must resolve the service category');
+    expect(/category\?\.icon/.test(fn), 'the icon must fall back to the category icon');
+    expect(!/icon: *d\.icon *\?\? *'🏠'/.test(fn), 'the bare house fallback is back');
+  });
+
   console.log('\nSuspension releases a market, and reinstating tries to reclaim it:');
 
   await check('suspending a vendor releases their territory', async () => {

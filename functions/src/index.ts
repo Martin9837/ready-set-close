@@ -1145,8 +1145,19 @@ export const approveUser = functions.https.onCall(async (data, context) => {
     });
 
     // Publish the catalogue listing so buyers can see them.
+    // `serviceId` and `name` travel onto the listing, not just the user doc.
+    //
+    // Without them the catalogue card has nothing to render: `toService`
+    // defaulted the name to an empty string and the icon to a generic house,
+    // so every approved vendor appeared as an unnamed house with no phone
+    // number until somebody hand-edited Firestore. With the category present
+    // the card can at least name itself and show the right icon from the
+    // moment it is published, and anything the vendor later edits overwrites
+    // these.
     tx.set(db.collection('vendors').doc(vendorId), {
       uid, approved: true, tier: tier === 'tier1' ? 'premium' : 'local',
+      serviceId,
+      name: user.name ?? '',
       updatedAt: FieldValue.serverTimestamp(),
     }, { merge: true });
   });

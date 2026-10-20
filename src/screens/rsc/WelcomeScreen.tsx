@@ -1,5 +1,7 @@
 import React from 'react';
-import { View, Text, StyleSheet, ScrollView, TouchableOpacity } from 'react-native';
+import {
+  View, Text, StyleSheet, ScrollView, TouchableOpacity, Image,
+} from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { Colors, Gradients, Radius, Shadow } from '../../theme/colors';
@@ -39,7 +41,7 @@ export default function WelcomeScreen({ navigation }: Props) {
         showsVerticalScrollIndicator={false}
       >
         <View style={styles.brand}>
-          <Text style={styles.logo}>🏠</Text>
+          <Image source={require('../../../assets/brand-key.png')} style={styles.logo} resizeMode="contain" />
           <Text style={styles.title}>Ready Set Close</Text>
           <Text style={styles.sub}>Your move-in ready home, starts here</Text>
         </View>
@@ -101,7 +103,8 @@ const styles = StyleSheet.create({
   content: { paddingHorizontal: 24 },
 
   brand:  { alignItems: 'center', marginBottom: 32 },
-  logo:   { fontSize: 48, marginBottom: 12 },
+  // See SplashScreen: the brand mark, replacing the placeholder 🏠.
+  logo:   { width: 52, height: 84, marginBottom: 12 },
   title:  { fontSize: 27, fontWeight: '800', color: Colors.white },
   sub:    { fontSize: 13, color: 'rgba(255,255,255,0.6)', marginTop: 6, textAlign: 'center' },
 

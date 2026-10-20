@@ -13,6 +13,7 @@ import {
 } from 'firebase/firestore';
 import { db } from '../../config/firebase';
 import type { Service, Deal, Tip, Realtor } from '../types';
+import { serviceCategory } from '../serviceCategories';
 import { daysUntilDate } from '../dates';
 
 // ─── Mappers ─────────────────────────────────────────────────────────────────
@@ -20,10 +21,25 @@ import { daysUntilDate } from '../dates';
 // rendering "undefined" into the UI.
 
 function toService(id: string, d: Record<string, any>): Service {
+  // Fall back to the vendor's own SERVICE CATEGORY, not a house.
+  //
+  // Nothing writes `vendors.icon` — there is no vendor profile editor, and
+  // `approveUser` publishes the listing with only uid/approved/tier/serviceId.
+  // So the previous `?? '🏠'` was not an edge case: EVERY real vendor in the
+  // catalogue rendered the same generic house, on the home grid, the local
+  // list, the vendor detail page and the deals tab. The client noticed before
+  // a single vendor had been approved.
+  //
+  // The category is already chosen at signup and already carries an icon, so
+  // a security vendor gets a shield and a solar vendor gets a sun with no
+  // action from anybody. The house remains only for a listing whose category
+  // is missing entirely, which should not happen.
+  const category = typeof d.serviceId === 'string' ? serviceCategory(d.serviceId) : undefined;
+
   return {
     id,
-    name:      d.name      ?? '',
-    icon:      d.icon      ?? '🏠',
+    name:      d.name      ?? category?.name ?? '',
+    icon:      d.icon      ?? category?.icon ?? '🏠',
     vendor:    d.vendor    ?? d.companyName ?? '',
     rating:    typeof d.rating  === 'number' ? d.rating  : 0,
     reviews:   typeof d.reviews === 'number' ? d.reviews : 0,
